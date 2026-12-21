@@ -1,0 +1,11 @@
+{
+  "name": "stack-update-checker",
+  "version": "0.0.0",
+  "private": true,
+  "bin": {
+    "stack-check": "launcher.mjs"
+  },
+  "files": [
+    "launcher.mjs"
+  ]
+}

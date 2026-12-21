@@ -61,7 +61,7 @@ The config the script writes before `add`. `<name>` is `sc-probe-dummy`, `<tgz>`
 
 ## Fallback for every non-passing cell
 
-The commands come from spec §4.3 (the Bun one does not). **None is tested**: `stack-check` does not exist yet.
+The commands come from spec §4.3 (the Bun one does not). `packages/npm/launcher.pm.test.mjs` proves `npm exec -- stack-check init` (npm 11.21.3), `yarn stack-check init` (Yarn 1.22.22) and `bunx stack-check init` (Bun 1.4.5), each after `add -D` of a local tarball. **The other cells are untested**: npm 12, Yarn 4 and every pnpm version.
 
 | cell | fallback |
 |---|---|
@@ -97,6 +97,6 @@ The three local-binary cells are labelled with the versions above but the script
 ## Gate verdict (spec Phase 0)
 
 - **Install-only activation on at least one configuration, no manual script edits: met.** npm 11.21.3, Yarn 1.22.22 and Yarn 4.13.0 (both linkers) pass with default settings; npm 12.2.3 and Yarn 4.19.0 pass with the approval above.
-- **Unsupported cases reported with a one-command fallback: documented, not proven** (commands untested).
-- **Application launches even when the checker fails: not tested** by this probe.
+- **Unsupported cases reported with a one-command fallback: partly proven** (tested on npm 11.21.3, Yarn 1.22.22 and Bun 1.4.5 only).
+- **Application launches even when the checker fails: met on Linux** with a fake checker, absent or exiting 1 (`launcher.test.mjs`, test 11). Not tested by this probe.
 - **Overall: not yet passed.** The install-hook part is feasible; universal install-only activation is not.
