@@ -1,0 +1,11 @@
+schema_version: 2
+project_id: "91281cf2-09a4-412b-864e-b72799a2c424"
+project_key: "SUC"
+context:
+  remote: "git@github.com:torisutanjon/stack-update-checker-context.git"
+  branch: "main"
+runtime:
+  minimum_version: "1.0.0"
+workflow:
+  profile: "standard"
+  policy_ref: "policy/PROJECT.md"
