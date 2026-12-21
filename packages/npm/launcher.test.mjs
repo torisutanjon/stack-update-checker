@@ -1,0 +1,291 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { after, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { CHECKER, KEY, VENDORED, readPkg, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
+
+const LAUNCHER = fileURLToPath(new URL('./launcher.mjs', import.meta.url));
+const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
+const spawned = new Set();
+
+const APP = `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+const { APP_MODE = '', APP_AWAIT_CHECKER, APP_DELAY, FOO } = process.env;
+writeFileSync('app.pid', String(process.pid));
+if (APP_AWAIT_CHECKER) while (!existsSync('checker.pid') || !readFileSync('checker.pid', 'utf8')) await sleep(10);
+if (APP_DELAY) await sleep(Number(APP_DELAY));
+if (APP_MODE === 'wait') {
+  for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => { writeFileSync('app.signal', s); process.exit(0); });
+  setTimeout(() => {}, 30000);
+}
+console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), FOO, event: process.env.npm_lifecycle_event, ttyIn: !!process.stdin.isTTY }));
+if (APP_MODE.startsWith('exit:')) process.exit(Number(APP_MODE.slice(5)));
+else if (APP_MODE === 'killself') process.kill(process.pid, 'SIGTERM');
+else if (APP_MODE !== 'wait' && !process.stdin.isTTY) process.stdin.pipe(process.stdout);
+`;
+
+const FAKE_CHECKER = `#!/usr/bin/env node
+const { writeFileSync } = require('node:fs');
+const { CHECKER_MODE } = process.env;
+let bytes = 0;
+writeFileSync('checker.bytes', '0');
+process.stdout.write('checker-out\\n');
+writeFileSync('checker.pid', String(process.pid));
+if (CHECKER_MODE === 'exit1') process.exit(1);
+if (CHECKER_MODE === 'sleep') setTimeout(() => {}, 30000);
+else process.stdin.on('data', (d) => writeFileSync('checker.bytes', String((bytes += d.length)))).on('end', () => writeFileSync('checker.eof', ''));
+`;
+
+const BIN = join(ROOT, 'bin');
+mkdirSync(BIN);
+writeFileSync(join(BIN, CHECKER), FAKE_CHECKER, { mode: 0o755 });
+
+const BASE_PATH = [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter);
+const env = (extra = {}) => ({ PATH: BIN + delimiter + BASE_PATH, HOME: ROOT, FOO: 'bar', npm_lifecycle_event: 'dev', ...extra });
+const json = (pkg, indent = 2) => JSON.stringify(pkg, null, indent) + '\n';
+const read = (dir, file) => readFileSync(join(dir, file), 'utf8');
+
+const cli = (dir, args, opts = {}) =>
+  spawnSync(process.execPath, [LAUNCHER, ...args], { cwd: dir, env: env(), encoding: 'utf8', timeout: 10000, ...opts });
+
+function project(dev = 'node app.mjs') {
+  const dir = mkdtempSync(join(ROOT, 'p-'));
+  writeFileSync(join(dir, 'app.mjs'), APP);
+  writeFileSync(join(dir, 'package.json'), json({ name: 'x', scripts: { dev } }));
+  return dir;
+}
+
+function ready(dev) {
+  const dir = project(dev);
+  const res = cli(dir, ['init']);
+  assert.equal(res.status, 0, res.stderr);
+  return dir;
+}
+
+const run = (dir, args = [], extra = {}, opts = {}) =>
+  spawnSync(process.execPath, [VENDORED, 'run', 'dev', ...args], { cwd: dir, env: env(extra), encoding: 'utf8', timeout: 10000, ...opts });
+
+function start(dir, extra, opts = {}) {
+  const child = spawn(process.execPath, [VENDORED, 'run', 'dev'], { cwd: dir, env: env(extra), stdio: 'ignore', ...opts });
+  spawned.add(child.pid);
+  const done = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+  return { child, done };
+}
+
+async function until(check, ms = 5000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) if (check()) return true;
+  return false;
+}
+
+async function pidOf(dir, file) {
+  assert.ok(await until(() => existsSync(join(dir, file)) && read(dir, file)), `${file} never written`);
+  const pid = Number(read(dir, file));
+  spawned.add(pid);
+  return pid;
+}
+
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const gone = async (...pids) => {
+  for (const pid of pids) assert.ok(await until(() => !alive(pid), 2000), `pid ${pid} still alive`);
+};
+
+// app stays up until it is signalled; resolves once app and checker are both running
+async function waiting(opts) {
+  const dir = ready();
+  const launcher = start(dir, { APP_MODE: 'wait', APP_AWAIT_CHECKER: '1' }, opts);
+  assert.ok(await until(() => existsSync(join(dir, 'checker.pid')) && read(dir, 'checker.pid')));
+  const app = await pidOf(dir, 'app.pid');
+  const checker = await pidOf(dir, 'checker.pid');
+  await sleep(200); // let the app install its handlers
+  return { dir, app, checker, ...launcher };
+}
+
+after(() => {
+  for (const dir of readdirSync(ROOT)) {
+    for (const file of ['app.pid', 'checker.pid']) {
+      const path = join(ROOT, dir, file);
+      if (existsSync(path)) spawned.add(Number(readFileSync(path, 'utf8')));
+    }
+  }
+  for (const pid of spawned) if (pid > 1 && alive(pid)) process.kill(pid, 'SIGKILL');
+  rmSync(ROOT, { recursive: true, force: true });
+});
+
+test('wrapperFor and shellQuote', () => {
+  assert.equal(wrapperFor('dev:web'), `node ${VENDORED} run dev:web`);
+  assert.throws(() => wrapperFor('a b'));
+  assert.equal(shellQuote('--port=3'), '--port=3');
+  assert.equal(shellQuote("it's"), `'it'\\''s'`);
+  assert.equal(shellQuote(''), "''");
+});
+
+test('1 wrapPkg stores the command byte-exact', () => {
+  for (const cmd of ['a && b', `echo "x y" 'z'`, 'echo $FOO', 'a\nb', 'echo héllo 日本 🚀', 'FOO=1 node app.mjs']) {
+    const pkg = { scripts: { dev: cmd } };
+    const out = wrapPkg(pkg);
+    assert.equal(out.changed, true);
+    assert.equal(out.pkg.scripts.dev, wrapperFor('dev'));
+    assert.equal(out.pkg[KEY].originalScripts.dev, cmd);
+    assert.deepEqual(pkg, { scripts: { dev: cmd } });
+    assert.equal(wrapPkg(out.pkg).changed, false);
+  }
+});
+
+test('2 second init leaves bytes unchanged, also via a .bin symlink', () => {
+  const dir = project();
+  const link = join(dir, 'stack-check');
+  symlinkSync(LAUNCHER, link);
+  const init = () => spawnSync(process.execPath, [link, 'init'], { cwd: dir, env: env(), encoding: 'utf8' });
+  assert.equal(init().status, 0);
+  const first = [read(dir, 'package.json'), read(dir, VENDORED)];
+  assert.equal(JSON.parse(first[0]).scripts.dev, wrapperFor('dev'));
+  assert.equal(first[1], readFileSync(LAUNCHER, 'utf8'));
+  assert.equal(init().status, 0);
+  assert.deepEqual([read(dir, 'package.json'), read(dir, VENDORED)], first);
+});
+
+test('3 init then remove is byte-identical and keeps other config', () => {
+  const pkg = { name: 'x', scripts: { dev: 'node app.mjs', build: 'b' }, [KEY]: { keep: true } };
+  const variants = [json(pkg, 2), json(pkg, '\t'), json(pkg, 4).replace(/\n/g, '\r\n'), json(pkg).trimEnd()];
+  for (const text of variants) {
+    const dir = project();
+    writeFileSync(join(dir, 'package.json'), text);
+    assert.equal(cli(dir, ['init']).status, 0);
+    assert.notEqual(read(dir, 'package.json'), text);
+    assert.equal(cli(dir, ['remove']).status, 0);
+    assert.equal(read(dir, 'package.json'), text);
+    assert.equal(existsSync(join(dir, '.stack-check')), false);
+    assert.deepEqual(readdirSync(dir).sort(), ['app.mjs', 'package.json']);
+  }
+  const dir = project();
+  const fmt = readPkg(dir);
+  writePkg(dir, fmt.pkg, fmt);
+  assert.equal(read(dir, 'package.json'), json(fmt.pkg));
+});
+
+test('4 user edits survive unwrap', () => {
+  const wrapped = wrapPkg({ scripts: { dev: 'a', build: 'b' } }).pkg;
+  const edited = { ...wrapped, scripts: { dev: 'mine', build: 'b2' } };
+  const out = unwrapPkg(edited);
+  assert.deepEqual(out.pkg, { scripts: { dev: 'mine', build: 'b2' } });
+  assert.equal(out.changed, true);
+  assert.match(out.warning, /dev/);
+  assert.equal(edited[KEY].originalScripts.dev, 'a');
+  assert.deepEqual(unwrapPkg({ ...wrapped, scripts: { ...wrapped.scripts, build: 'b2' } }).pkg, { scripts: { dev: 'a', build: 'b2' } });
+  const plain = { scripts: { dev: 'a' } };
+  assert.deepEqual(unwrapPkg(plain), { pkg: plain, changed: false });
+});
+
+test('5 missing script and unsafe script name throw', () => {
+  assert.throws(() => wrapPkg({ scripts: { build: 'b' } }), /no "dev" script/);
+  assert.throws(() => wrapPkg({}), /no "dev" script/);
+  assert.throws(() => wrapPkg({ scripts: { 'a b': 'x' } }, 'a b'));
+});
+
+test('6 arguments arrive as with a plain script run', () => {
+  const dir = ready();
+  const args = ['a b', '$HOME', "it's", '', '--port', '3'];
+  const base = spawnSync('sh', ['-c', 'node app.mjs "$@"', 'sh', ...args], { cwd: dir, env: env(), encoding: 'utf8' });
+  const res = run(dir, args);
+  assert.deepEqual(JSON.parse(res.stdout).argv, args);
+  assert.equal(res.stdout, base.stdout);
+});
+
+test('7 environment matches; stdout is only the app', () => {
+  const dir = ready();
+  const res = run(dir, [], { APP_AWAIT_CHECKER: '1' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, JSON.stringify({ argv: [], cwd: dir, FOO: 'bar', event: 'dev', ttyIn: false }) + '\n');
+  assert.equal(res.stderr, 'checker-out\n');
+});
+
+test('8 exit code and signal propagate', () => {
+  const dir = ready();
+  assert.equal(run(dir, [], { APP_MODE: 'exit:7' }).status, 7);
+  assert.equal(run(dir, [], { APP_MODE: 'killself' }).signal, 'SIGTERM');
+});
+
+test('9 SIGTERM to the launcher reaches the app and nothing remains', async () => {
+  const { dir, app, checker, child, done } = await waiting();
+  child.kill('SIGTERM');
+  assert.deepEqual(await done, { code: 0, signal: null });
+  assert.equal(read(dir, 'app.signal'), 'SIGTERM');
+  await gone(child.pid, app, checker);
+});
+
+test('10 SIGINT to the process group leaves nothing', async () => {
+  const { dir, app, checker, child, done } = await waiting({ detached: true });
+  process.kill(-child.pid, 'SIGINT');
+  await done;
+  assert.equal(read(dir, 'app.signal'), 'SIGINT');
+  await gone(child.pid, app, checker);
+});
+
+test('11 an absent or failing checker changes nothing', () => {
+  const dir = ready();
+  const extra = { APP_MODE: 'exit:3' };
+  const absent = run(dir, ['z'], { ...extra, PATH: BASE_PATH });
+  const failing = run(dir, ['z'], { ...extra, CHECKER_MODE: 'exit1', APP_AWAIT_CHECKER: '1' });
+  assert.equal(absent.status, 3);
+  assert.equal(failing.status, 3);
+  assert.equal(absent.stderr, '');
+  assert.equal(failing.stdout, absent.stdout);
+});
+
+test('12 a slow checker is killed when the app exits', async () => {
+  const dir = ready();
+  const began = Date.now();
+  const res = run(dir, [], { CHECKER_MODE: 'sleep', APP_AWAIT_CHECKER: '1' }, { stdio: 'ignore' });
+  assert.equal(res.status, 0);
+  assert.ok(Date.now() - began < 5000);
+  await gone(await pidOf(dir, 'checker.pid'));
+});
+
+test('13 checker sees EOF when the launcher is SIGKILLed', async () => {
+  const { dir, app, checker, child, done } = await waiting();
+  child.kill('SIGKILL');
+  await done;
+  await gone(checker);
+  assert.ok(existsSync(join(dir, 'checker.eof')));
+  process.kill(app, 'SIGKILL');
+});
+
+test('14 piped stdin reaches the app, not the checker', () => {
+  const dir = ready();
+  const res = run(dir, [], { APP_AWAIT_CHECKER: '1', APP_DELAY: '200' }, { input: 'hello\n' });
+  assert.ok(res.stdout.endsWith('}\nhello\n'), res.stdout);
+  assert.equal(read(dir, 'checker.bytes'), '0');
+});
+
+test('15 the app keeps a TTY', (t) => {
+  if (spawnSync('script', ['--version']).status !== 0) return t.skip('no util-linux script');
+  const dir = ready();
+  const res = spawnSync('script', ['-qec', `node ${VENDORED} run dev`, '/dev/null'], { cwd: dir, env: env(), encoding: 'utf8', input: '', timeout: 10000 });
+  assert.match(res.stdout, /"ttyIn":true/);
+});
+
+test('16 CI does not spawn the checker', () => {
+  const dir = ready();
+  assert.equal(run(dir, [], { CI: '1', APP_DELAY: '500' }).status, 0);
+  assert.equal(existsSync(join(dir, 'checker.pid')), false);
+});
+
+test('17 a missing stored original exits 1 with a message', () => {
+  const dir = ready();
+  writeFileSync(join(dir, 'package.json'), json({ scripts: { dev: wrapperFor('dev') } }));
+  const res = run(dir);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /run `stack-check init`/);
+});
