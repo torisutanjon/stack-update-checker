@@ -57,6 +57,8 @@ The tables are the first of two consecutive runs, followed by the reference envi
 | cached peak RSS <= 10 MB | 54992 KB: miss | 3468 KB: pass |
 | binary <= 5 MB | n/a (needs the Node.js runtime) | 420696 B: pass |
 
+The added startup row covers runs with a checker on `PATH`. With no `stack-check-scan` on `PATH`, added p95 was 163 to 221 ms across both runs, which misses the 50 ms target on this machine (see "Reading the numbers").
+
 ### Environment
 
 | item | value |
