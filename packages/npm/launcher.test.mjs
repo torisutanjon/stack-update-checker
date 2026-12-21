@@ -13,7 +13,7 @@ const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
 const spawned = new Set();
 
 const APP = `
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 const { APP_MODE = '', APP_AWAIT_CHECKER, APP_DELAY, FOO } = process.env;
 writeFileSync('app.pid', String(process.pid));
@@ -23,10 +23,15 @@ if (APP_MODE === 'wait') {
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => { writeFileSync('app.signal', s); process.exit(0); });
   setTimeout(() => {}, 30000);
 }
+if (APP_MODE === 'count') {
+  process.on('SIGINT', () => { appendFileSync('app.ints', 'x'); setTimeout(() => process.exit(0), 500); });
+  writeFileSync('app.ready', '');
+  setTimeout(() => {}, 10000);
+}
 console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), FOO, event: process.env.npm_lifecycle_event, ttyIn: !!process.stdin.isTTY }));
 if (APP_MODE.startsWith('exit:')) process.exit(Number(APP_MODE.slice(5)));
 else if (APP_MODE === 'killself') process.kill(process.pid, 'SIGTERM');
-else if (APP_MODE !== 'wait' && !process.stdin.isTTY) process.stdin.pipe(process.stdout);
+else if (APP_MODE !== 'wait' && APP_MODE !== 'count' && !process.stdin.isTTY) process.stdin.pipe(process.stdout);
 `;
 
 const FAKE_CHECKER = `#!/usr/bin/env node
@@ -102,8 +107,8 @@ const gone = async (...pids) => {
 };
 
 // app stays up until it is signalled; resolves once app and checker are both running
-async function waiting(opts) {
-  const dir = ready();
+async function waiting(opts, dev) {
+  const dir = ready(dev);
   const launcher = start(dir, { APP_MODE: 'wait', APP_AWAIT_CHECKER: '1' }, opts);
   assert.ok(await until(() => existsSync(join(dir, 'checker.pid')) && read(dir, 'checker.pid')));
   const app = await pidOf(dir, 'app.pid');
@@ -158,7 +163,7 @@ test('2 second init leaves bytes unchanged, also via a .bin symlink', () => {
 
 test('3 init then remove is byte-identical and keeps other config', () => {
   const pkg = { name: 'x', scripts: { dev: 'node app.mjs', build: 'b' }, [KEY]: { keep: true } };
-  const variants = [json(pkg, 2), json(pkg, '\t'), json(pkg, 4).replace(/\n/g, '\r\n'), json(pkg).trimEnd()];
+  const variants = [json(pkg, 2), json(pkg, '\t'), json(pkg, 4).replace(/\n/g, '\r\n'), json(pkg).trimEnd(), '\uFEFF' + json(pkg)];
   for (const text of variants) {
     const dir = project();
     writeFileSync(join(dir, 'package.json'), text);
@@ -194,6 +199,14 @@ test('5 missing script and unsafe script name throw', () => {
   assert.throws(() => wrapPkg({ scripts: { 'a b': 'x' } }, 'a b'));
 });
 
+test('5b a failed init leaves nothing behind', () => {
+  for (const script of ['nope', 'a b']) {
+    const dir = project();
+    assert.equal(cli(dir, ['init', script]).status, 1);
+    assert.deepEqual(readdirSync(dir).sort(), ['app.mjs', 'package.json']);
+  }
+});
+
 test('6 arguments arrive as with a plain script run', () => {
   const dir = ready();
   const args = ['a b', '$HOME', "it's", '', '--port', '3'];
@@ -211,18 +224,44 @@ test('7 environment matches; stdout is only the app', () => {
   assert.equal(res.stderr, 'checker-out\n');
 });
 
-test('8 exit code and signal propagate', () => {
-  const dir = ready();
-  assert.equal(run(dir, [], { APP_MODE: 'exit:7' }).status, 7);
-  assert.equal(run(dir, [], { APP_MODE: 'killself' }).signal, 'SIGTERM');
+test('8 exit code and signal match a plain shell run', () => {
+  for (const mode of ['exit:7', 'killself']) {
+    const dir = ready();
+    const base = spawnSync('sh', ['-c', 'node app.mjs'], { cwd: dir, env: env({ APP_MODE: mode }), encoding: 'utf8' });
+    const res = run(dir, [], { APP_MODE: mode });
+    assert.deepEqual([res.status, res.signal], [base.status, base.signal], mode);
+  }
+  assert.equal(run(ready('kill -TERM $$')).signal, 'SIGTERM');
 });
 
-test('9 SIGTERM to the launcher reaches the app and nothing remains', async () => {
-  const { dir, app, checker, child, done } = await waiting();
-  child.kill('SIGTERM');
-  assert.deepEqual(await done, { code: 0, signal: null });
-  assert.equal(read(dir, 'app.signal'), 'SIGTERM');
-  await gone(child.pid, app, checker);
+for (const dev of ['node app.mjs', 'true && node app.mjs']) {
+  test(`9 SIGTERM to the launcher reaches the app and nothing remains: ${dev}`, async () => {
+    const { dir, app, checker, child, done } = await waiting(undefined, dev);
+    child.kill('SIGTERM');
+    await done;
+    assert.ok(await until(() => existsSync(join(dir, 'app.signal')) && read(dir, 'app.signal') === 'SIGTERM', 2000), 'app never got SIGTERM');
+    await gone(child.pid, app, checker);
+  });
+}
+
+test('9b Ctrl+C from a terminal reaches the app exactly once', async (t) => {
+  if (spawnSync('script', ['--version']).status !== 0) return t.skip('no util-linux script');
+  const dir = ready('true && node app.mjs');
+  // the outer shell traps INT and lingers, so the pty outlives a duplicate delivery
+  const term = spawn('script', ['-qec', `trap : INT; node ${VENDORED} run dev; sleep 1`, '/dev/null'], {
+    cwd: dir,
+    env: env({ APP_MODE: 'count', SHELL: '/bin/sh' }),
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  spawned.add(term.pid);
+  const done = new Promise((resolve) => term.on('exit', resolve));
+  assert.ok(await until(() => existsSync(join(dir, 'app.ready'))), 'app never ready');
+  const app = await pidOf(dir, 'app.pid');
+  term.stdin.write('\x03');
+  await done;
+  term.stdin.end();
+  assert.equal(read(dir, 'app.ints'), 'x');
+  await gone(app);
 });
 
 test('10 SIGINT to the process group leaves nothing', async () => {

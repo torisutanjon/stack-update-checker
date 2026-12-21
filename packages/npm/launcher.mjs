@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
 import { join } from 'node:path';
@@ -49,21 +49,53 @@ export function unwrapPkg(pkg, script = 'dev') {
 }
 
 export function readPkg(dir) {
-  const text = readFileSync(join(dir, 'package.json'), 'utf8');
-  return { pkg: JSON.parse(text), indent: text.match(/^[ \t]+/m)?.[0] ?? 2, crlf: text.includes('\r\n') };
+  let text = readFileSync(join(dir, 'package.json'), 'utf8');
+  const bom = text.startsWith('\uFEFF');
+  if (bom) text = text.slice(1);
+  return { pkg: JSON.parse(text), indent: text.match(/^[ \t]+/m)?.[0] ?? 2, crlf: text.includes('\r\n'), bom };
 }
 
-export function writePkg(dir, pkg, { indent, crlf }) {
+export function writePkg(dir, pkg, { indent, crlf, bom }) {
   const file = join(dir, 'package.json');
   let text = JSON.stringify(pkg, null, indent);
   if (readFileSync(file, 'utf8').endsWith('\n')) text += '\n';
   if (crlf) text = text.replaceAll('\n', '\r\n');
+  if (bom) text = '\uFEFF' + text;
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     writeFileSync(tmp, text, { flag: 'wx', mode: statSync(file).mode });
     renameSync(tmp, file);
   } finally {
     rmSync(tmp, { force: true });
+  }
+}
+
+// every transitive child of pid; [] when ps cannot tell (or on win32)
+function descendants(pid) {
+  if (process.platform === 'win32') return [];
+  try {
+    const rows = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' })
+      .trim()
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/).map(Number));
+    const found = [pid];
+    for (const parent of found) for (const [child, ppid] of rows) if (ppid === parent) found.push(child);
+    return found.slice(1);
+  } catch {
+    return [];
+  }
+}
+
+// the shell may stay between us and the app, so signal everything below it
+function signalTree(app, signal) {
+  const below = descendants(app.pid); // before any kill: orphans get reparented
+  app.kill(signal);
+  for (const pid of below) {
+    try {
+      process.kill(pid, signal);
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
   }
 }
 
@@ -86,7 +118,13 @@ export function run(dir, script, args) {
       // the checker must never affect the app
     }
   }
-  const forwards = SIGNALS.map((signal) => [signal, () => app.kill(signal)]);
+  const forwards = SIGNALS.map((signal) => [
+    signal,
+    () => {
+      // Ctrl+C already reached the whole terminal group; listening alone keeps us waiting
+      if (signal !== 'SIGINT' || !process.stdin.isTTY) signalTree(app, signal);
+    },
+  ]);
   for (const [signal, forward] of forwards) process.on(signal, forward);
   app.on('exit', (code, signal) => {
     checker?.kill();
@@ -105,12 +143,12 @@ export function main(argv, dir = process.cwd()) {
   const [command, script] = argv;
   if (command === 'init') {
     if (!existsSync(join(dir, 'package.json'))) throw new Error('no package.json here');
+    const fmt = readPkg(dir);
+    const { pkg, changed } = wrapPkg(fmt.pkg, script); // throws before anything is created
     mkdirSync(join(dir, '.stack-check'), { recursive: true });
     const self = readFileSync(fileURLToPath(import.meta.url));
     const copy = join(dir, VENDORED);
     if (!existsSync(copy) || !self.equals(readFileSync(copy))) writeFileSync(copy, self);
-    const fmt = readPkg(dir);
-    const { pkg, changed } = wrapPkg(fmt.pkg, script);
     if (changed) writePkg(dir, pkg, fmt);
     console.log(changed ? 'stack-check: initialized' : 'stack-check: already initialized');
   } else if (command === 'remove') {
