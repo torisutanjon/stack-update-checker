@@ -1,0 +1,19 @@
+[package]
+name = "stack-check-scan"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = "1"
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# standalone: never join a parent workspace
+[workspace]
