@@ -2,7 +2,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const VENDORED = '.stack-check/run.mjs';
@@ -70,6 +70,18 @@ export function writePkg(dir, pkg, { indent, crlf, bom }) {
   }
 }
 
+// the shell the package manager itself would run the script with
+export function scriptShell(env = process.env) {
+  if (env.npm_config_script_shell) return env.npm_config_script_shell;
+  if (process.platform === 'win32') return true;
+  if (env.npm_config_user_agent?.startsWith('bun/')) {
+    const dirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
+    return dirs.map((dir) => join(dir, 'bash')).find((file) => existsSync(file)) ?? 'sh';
+  }
+  if (env.npm_config_user_agent?.startsWith('yarn/')) return '/bin/sh'; // Yarn 1
+  return 'sh';
+}
+
 // every transitive child of pid; [] when ps cannot tell (or on win32)
 function descendants(pid) {
   if (process.platform === 'win32') return [];
@@ -107,7 +119,7 @@ export function run(dir, script, args) {
   }
   const app = spawn(original + args.map((a) => ' ' + shellQuote(a)).join(''), {
     stdio: 'inherit',
-    shell: process.env.npm_config_script_shell || true,
+    shell: scriptShell(),
   });
   let checker;
   if (!process.env.CI) {

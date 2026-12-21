@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CHECKER, KEY, VENDORED, readPkg, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
+import { CHECKER, KEY, VENDORED, readPkg, scriptShell, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
 
 const LAUNCHER = fileURLToPath(new URL('./launcher.mjs', import.meta.url));
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
@@ -327,4 +327,17 @@ test('17 a missing stored original exits 1 with a message', () => {
   const res = run(dir);
   assert.equal(res.status, 1);
   assert.match(res.stderr, /run `stack-check init`/);
+});
+
+test('18 script shell follows the package manager', () => {
+  const bun = { npm_config_user_agent: 'bun/1.4.5 npm/? node/v24', PATH: BASE_PATH };
+  assert.equal(scriptShell({ ...bun, npm_config_script_shell: '/x/sh' }), '/x/sh');
+  if (process.platform === 'win32') return assert.equal(scriptShell(bun), true);
+  assert.match(scriptShell(bun), /\/bash$/);
+  assert.equal(scriptShell({ ...bun, PATH: ROOT }), 'sh');
+  assert.equal(scriptShell({ npm_config_user_agent: 'npm/11.21.3', PATH: BASE_PATH }), 'sh');
+  assert.equal(scriptShell({ npm_config_user_agent: 'yarn/1.22.22 npm/? node/v24', PATH: BASE_PATH }), '/bin/sh');
+  const res = run(ready('[[ 1 == 1 ]] && node app.mjs'), [], bun);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).event, 'dev');
 });
