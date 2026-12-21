@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { MARKER, classify, hookSource, isolatedEnv, wrapDev } from './probe-install-hooks.mjs';
+import { MARKER, MATRIX, classify, hookSource, isolatedEnv, wrapDev } from './probe-install-hooks.mjs';
 
 const DEV = `node -e "console.log('a b')" && echo "x y" $FOO`;
 
@@ -65,5 +65,12 @@ test('hookSource wraps dev in the INIT_CWD package and writes a record', () => {
     assert.equal(JSON.parse(readFileSync(join(root, '.sc-probe-record.json'), 'utf8')).wrote, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('every matrix cell forwards the subcommand args to its package manager', () => {
+  for (const cell of MATRIX) {
+    const [, args] = cell.cmd(['install']);
+    assert.equal(args.at(-1), 'install', `${cell.pm}@${cell.version}`);
   }
 });

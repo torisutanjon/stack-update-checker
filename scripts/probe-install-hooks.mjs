@@ -74,8 +74,8 @@ try {
 
 const projectDir = (tmp) => join(tmp, 'project');
 const SPEC = `file:./${TARBALL}`;
-const local = (bin) => () => [bin, ['add', '-D', SPEC]];
-const viaExec = (pkg, bin, spec = SPEC) => () => ['npm', ['exec', '--yes', `--package=${pkg}`, '--', bin, 'add', '-D', spec]];
+const local = (bin) => (args) => [bin, args];
+const viaExec = (pkg, bin) => (args) => ['npm', ['exec', '--yes', `--package=${pkg}`, '--', bin, ...args]];
 
 function editPackage(tmp, extra) {
   const file = join(projectDir(tmp), 'package.json');
@@ -112,7 +112,7 @@ export const MATRIX = [
   { pm: 'yarn', version: '1.22.22', cmd: local('yarn'), setup: noSetup },
   ...['4.13.0', '4.19.0'].flatMap((version) =>
     ['node-modules', 'pnp'].map((linker) => ({
-      pm: 'yarn', version, linker, cmd: viaExec(`@yarnpkg/cli-dist@${version}`, 'yarn', `${DUMMY}@${SPEC}`), setup: yarnBerry(linker),
+      pm: 'yarn', version, linker, cmd: viaExec(`@yarnpkg/cli-dist@${version}`, 'yarn'), spec: `${DUMMY}@${SPEC}`, setup: yarnBerry(linker),
     })),
   ),
   { pm: 'pnpm', version: '9.15.9', cmd: viaExec('pnpm@9.15.9', 'pnpm'), setup: noSetup },
@@ -149,11 +149,21 @@ async function runCell(cell, mode) {
     const pack = spawnSync('npm', ['pack', '--pack-destination', project], { cwd: dummy, env, encoding: 'utf8', timeout: 180_000 });
     if (pack.status !== 0) throw new Error(`npm pack failed: ${tail(pack)}`);
     cell.setup(tmp, mode);
-    const [bin, args] = cell.cmd(tmp, mode);
-    const result = spawnSync(bin, args, { cwd: project, env, encoding: 'utf8', timeout: 180_000 });
-    const record = readJson(join(project, RECORD));
-    const outcome = classify(record, readJson(join(project, 'package.json')), ORIGINAL_DEV);
-    return { pm: cell.pm, version: cell.version, linker: cell.linker ?? '-', mode, exit: result.status, stderrTail: tail(result), ...outcome, record };
+    const phase = (args) => {
+      const [bin, argv] = cell.cmd(args);
+      const result = spawnSync(bin, argv, { cwd: project, env, encoding: 'utf8', timeout: 180_000 });
+      const record = readJson(join(project, RECORD));
+      const outcome = classify(record, readJson(join(project, 'package.json')), ORIGINAL_DEV);
+      return { exit: result.status, stderrTail: tail(result), ...outcome, record };
+    };
+    const added = phase(['add', '-D', cell.spec ?? SPEC]);
+    for (const name of ['node_modules', '.pnp.cjs', RECORD]) rmSync(join(project, name), { recursive: true, force: true });
+    const again = phase(['install']);
+    return {
+      pm: cell.pm, version: cell.version, linker: cell.linker ?? '-', mode, ...added,
+      reinstallExit: again.exit, reinstallRan: again.hookRan, reinstallSurvived: again.survived,
+      reinstallStderrTail: again.stderrTail, reinstallRecord: again.record,
+    };
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -175,7 +185,7 @@ async function main(argv) {
   const out = option('--out');
   const cells = MATRIX.filter((cell) => !only || cell.pm === only);
   if (cells.length === 0) throw new Error(`no matrix cells for --only ${only}`);
-  const columns = ['pm', 'version', 'linker', 'mode', 'exit', 'hookRan', 'hookWrote', 'survived', 'result'];
+  const columns = ['pm', 'version', 'linker', 'mode', 'exit', 'hookRan', 'hookWrote', 'survived', 'result', 'reinstallExit', 'reinstallRan', 'reinstallSurvived'];
   console.log(`| ${columns.join(' | ')} |\n|${columns.map(() => '---').join('|')}|`);
   const rows = [];
   for (const cell of cells) {
