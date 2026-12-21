@@ -15,6 +15,7 @@ Script names may use letters, digits, `_ : . -`.
 - `init` copies the launcher to `.stack-check/run.mjs`, so the wrapper still works after the package is uninstalled.
 - The script becomes `node .stack-check/run.mjs run <script>`.
 - The original is kept in `package.json` under `stackUpdateChecker.originalScripts`.
+- A symlinked `package.json` stays a symlink; its target is rewritten.
 - Indentation, CRLF, BOM and the final newline are preserved. The file is replaced by atomic rename.
 
 ## Running and shell choice
@@ -41,7 +42,9 @@ This covers the checker only. If the stored original or `.stack-check/run.mjs` i
 
 - No stored original: nothing changes in `package.json`.
 - Script still equals the wrapper: the original is restored.
-- Script edited after `init`: your version is kept, the stored original is dropped, and a warning is printed.
+- Script edited after `init` but still calling `.stack-check/run.mjs` (e.g. `--port 3` appended): nothing changes, the stored original and `.stack-check/` are kept, and the warning names the original to restore by hand.
+- Script replaced after `init` (no longer calls `.stack-check/run.mjs`): your version is kept, the stored original is dropped, and a warning is printed.
+- `init` on an edited wrapper fails and writes nothing: restore the script to the wrapper, then run `remove`.
 - `.stack-check/` is deleted once no stored original remains.
 
 ## Results
@@ -60,6 +63,8 @@ Fallback commands: `npm exec -- stack-check init`, `yarn stack-check init`, `bun
 
 ## Limits
 
+- `init` refuses to run on Windows: the argument quoting is POSIX and unsafe under `cmd.exe`. `remove` still works.
+- The checker is killed on app exit, but its own child processes are not.
 - Linux/WSL, dash, Node 26 only. macOS, busybox, Windows, Node 18 untested. Yarn 2+, pnpm, npm 12 untested.
 - SIGTERM sent to the package manager orphans the app, with or without the wrapper.
 - When a shell stays between the launcher and the app, the launcher can return before the app finishes its shutdown cleanup, because the shell dies first. The app's exit code is then lost (measured for SIGTERM; inferred for Ctrl+C).

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CHECKER, KEY, VENDORED, readPkg, scriptShell, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
+import { CHECKER, KEY, VENDORED, main, readPkg, scriptShell, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
 
 const LAUNCHER = fileURLToPath(new URL('./launcher.mjs', import.meta.url));
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
@@ -340,4 +340,74 @@ test('18 script shell follows the package manager', () => {
   const res = run(ready('[[ 1 == 1 ]] && node app.mjs'), [], bun);
   assert.equal(res.status, 0, res.stderr);
   assert.equal(JSON.parse(res.stdout).event, 'dev');
+});
+
+test('19 a wrapper edited after init is kept, with its stored original', () => {
+  const dir = ready();
+  const edited = read(dir, 'package.json').replace(wrapperFor('dev'), `${wrapperFor('dev')} --port 3`);
+  writeFileSync(join(dir, 'package.json'), edited);
+  const res = cli(dir, ['remove']);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /by hand.*node app\.mjs/);
+  assert.equal(res.stdout, '');
+  assert.equal(read(dir, 'package.json'), edited);
+  assert.ok(existsSync(join(dir, VENDORED)));
+});
+
+test('20 init refuses an edited wrapper and writes nothing', () => {
+  const dir = ready();
+  const edited = read(dir, 'package.json').replace(wrapperFor('dev'), `${wrapperFor('dev')} --port 3`);
+  writeFileSync(join(dir, 'package.json'), edited);
+  writeFileSync(join(dir, VENDORED), 'old');
+  const res = cli(dir, ['init']);
+  assert.equal(res.status, 1);
+  assert.ok(res.stderr.includes(`"dev" already wrapped and edited; restore the script to \`${wrapperFor('dev')}\` then run remove`), res.stderr);
+  assert.equal(read(dir, 'package.json'), edited);
+  assert.equal(read(dir, VENDORED), 'old');
+});
+
+test('21 EPERM while signalling a descendant is ignored', async () => {
+  const dir = ready('node app.mjs; true'); // the shell stays, so the app is a descendant
+  writeFileSync(
+    join(dir, 'eperm.cjs'),
+    `const kill = process.kill.bind(process);
+process.kill = (pid, signal) => {
+  kill(pid, signal);
+  if (pid !== process.pid) throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+};`,
+  );
+  const child = spawn(process.execPath, ['--require', './eperm.cjs', VENDORED, 'run', 'dev'], { cwd: dir, env: env({ APP_MODE: 'wait' }), stdio: 'ignore' });
+  spawned.add(child.pid);
+  const done = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+  const app = await pidOf(dir, 'app.pid');
+  await sleep(200);
+  child.kill('SIGTERM');
+  assert.deepEqual(await done, { code: null, signal: 'SIGTERM' });
+  await gone(app);
+});
+
+test('22 init and remove write through a package.json symlink', () => {
+  const dir = project();
+  const target = join(mkdtempSync(join(ROOT, 't-')), 'package.json');
+  const file = join(dir, 'package.json');
+  const text = read(dir, 'package.json');
+  writeFileSync(target, text);
+  rmSync(file);
+  symlinkSync(target, file);
+  assert.equal(cli(dir, ['init']).status, 0);
+  assert.ok(lstatSync(file).isSymbolicLink());
+  assert.equal(JSON.parse(readFileSync(target, 'utf8')).scripts.dev, wrapperFor('dev'));
+  assert.equal(cli(dir, ['remove']).status, 0);
+  assert.ok(lstatSync(file).isSymbolicLink());
+  assert.equal(readFileSync(target, 'utf8'), text);
+});
+
+test('23 init is refused on Windows, remove is not', (t) => {
+  t.mock.method(console, 'log', () => {});
+  const dir = project();
+  assert.throws(() => main(['init'], dir, 'win32'), /Windows is not supported yet/);
+  assert.deepEqual(readdirSync(dir).sort(), ['app.mjs', 'package.json']);
+  const done = ready();
+  main(['remove'], done, 'win32');
+  assert.equal(JSON.parse(read(done, 'package.json')).scripts.dev, 'node app.mjs');
 });

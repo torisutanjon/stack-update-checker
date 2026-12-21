@@ -24,6 +24,9 @@ export function wrapPkg(pkg, script = 'dev') {
   if (typeof command !== 'string') throw new Error(`no "${script}" script`);
   const wrapper = wrapperFor(script);
   if (command === wrapper) return { pkg, changed: false };
+  if (command.includes(VENDORED)) {
+    throw new Error(`"${script}" already wrapped and edited; restore the script to \`${wrapper}\` then run remove`);
+  }
   return {
     pkg: {
       ...pkg,
@@ -37,11 +40,17 @@ export function wrapPkg(pkg, script = 'dev') {
 export function unwrapPkg(pkg, script = 'dev') {
   const command = pkg[KEY]?.originalScripts?.[script];
   if (typeof command !== 'string') return { pkg, changed: false };
+  const current = pkg.scripts?.[script];
+  const wrapped = current === wrapperFor(script);
+  if (!wrapped && current?.includes(VENDORED)) {
+    // the record is the only copy of the original, so keep it
+    return { pkg, changed: false, warning: `"${script}" still calls ${VENDORED} but was edited; restore it by hand to: ${command}` };
+  }
   const out = structuredClone(pkg);
   delete out[KEY].originalScripts[script];
   if (Object.keys(out[KEY].originalScripts).length === 0) delete out[KEY].originalScripts;
   if (Object.keys(out[KEY]).length === 0) delete out[KEY];
-  if (out.scripts?.[script] !== wrapperFor(script)) {
+  if (!wrapped) {
     return { pkg: out, changed: true, warning: `"${script}" script was edited after init; keeping your version` };
   }
   out.scripts[script] = command;
@@ -56,7 +65,7 @@ export function readPkg(dir) {
 }
 
 export function writePkg(dir, pkg, { indent, crlf, bom }) {
-  const file = join(dir, 'package.json');
+  const file = realpathSync(join(dir, 'package.json')); // a symlink must stay a symlink
   let text = JSON.stringify(pkg, null, indent);
   if (readFileSync(file, 'utf8').endsWith('\n')) text += '\n';
   if (crlf) text = text.replaceAll('\n', '\r\n');
@@ -106,7 +115,7 @@ function signalTree(app, signal) {
     try {
       process.kill(pid, signal);
     } catch (error) {
-      if (error.code !== 'ESRCH') throw error;
+      if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error;
     }
   }
 }
@@ -151,9 +160,10 @@ export function run(dir, script, args) {
   });
 }
 
-export function main(argv, dir = process.cwd()) {
+export function main(argv, dir = process.cwd(), platform = process.platform) {
   const [command, script] = argv;
   if (command === 'init') {
+    if (platform === 'win32') throw new Error('Windows is not supported yet'); // shellQuote is POSIX only
     if (!existsSync(join(dir, 'package.json'))) throw new Error('no package.json here');
     const fmt = readPkg(dir);
     const { pkg, changed } = wrapPkg(fmt.pkg, script); // throws before anything is created
@@ -169,7 +179,7 @@ export function main(argv, dir = process.cwd()) {
     if (changed) writePkg(dir, pkg, fmt);
     if (warning) console.error(`stack-check: ${warning}`);
     if (!pkg[KEY]?.originalScripts) rmSync(join(dir, '.stack-check'), { recursive: true, force: true });
-    console.log(changed ? 'stack-check: removed' : 'stack-check: nothing to remove');
+    if (changed || !warning) console.log(changed ? 'stack-check: removed' : 'stack-check: nothing to remove');
   } else if (command === 'run' && script) {
     run(dir, script, argv.slice(2));
   } else {
