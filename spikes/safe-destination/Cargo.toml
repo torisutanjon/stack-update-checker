@@ -1,0 +1,10 @@
+[package]
+name = "safe-destination"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ureq = { version = "~3.6", default-features = false } # no TLS: tests use local http
+
+[workspace]
