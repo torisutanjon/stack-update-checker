@@ -1,0 +1,101 @@
+# Network contracts
+
+For maintainers implementing network code. All facts checked live on 2026-12-22, unauthenticated.
+
+## A. APIs
+
+| Source | Contract | Limits / paging | Conditional | Policy | Source URL |
+|---|---|---|---|---|---|
+| npm metadata `registry.npmjs.org/{name}` (scoped `@s%2fn`) | Full `react`: 7.2 MB (1.4 MB gzip). Abbreviated (`Accept: application/vnd.npm.install-v1+json`): 1.2 MB br; omits `time`, `homepage`, `repository`; has `deprecated` | No paging. Terms call 5M requests/month never reasonable | ETag, `max-age=300`, 304 observed | Public APIs allowed; automating the npm website is not | [terms](https://docs.npmjs.com/policies/open-source-terms), [crawlers](https://docs.npmjs.com/policies/crawlers), [metadata](https://github.com/npm/registry/blob/main/docs/responses/package-metadata.md) |
+| npm `/{name}/latest` (2 KB; has `homepage`, `repository`), `/-/package/{name}/dist-tags` (238 B) | Small lookups | - | No ETag or Last-Modified | As above | As above |
+| npm `/-/npm/v1/security/advisories/bulk` | Works without auth. **NOT USED** | - | - | Terms restrict security data to personal/internal use | [terms](https://docs.npmjs.com/policies/open-source-terms) |
+| GitHub releases `/repos/{o}/{r}/releases` | User-Agent required (empty UA: 403). Renamed repos 301 to `/repositories/{id}`. Tags without a release are not listed | 60/h per IP; `per_page` max 100; `Link` header | 304 works, but unauthenticated 304s still cost quota (one run) | API use is not scraping under the AUP; docs advise serial requests | [releases](https://docs.github.com/en/rest/releases/releases), [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api), [AUP](https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies) |
+| GitHub `/advisories?ecosystem=npm&affects=n@v` | Default excludes malware (use `type=malware`) | `affects` max 1000; same 60/h pool; cursor via `Link` | ETag, Last-Modified | CC-BY 4.0: attribute | [global advisories](https://docs.github.com/en/rest/security-advisories/global-advisories) |
+| GitHub `/repos/{o}/{r}/security-advisories` | Per-repo advisories | Same 60/h pool | ETag | As above | As above |
+| GitLab `https://gitlab.com/{project}/-/releases.atom` | Use the feed: gitlab.com `robots.txt` disallows `/api/v*`. `/api/v4/projects/{id}/releases` works unauthenticated but is not used | API docs state 60/h and 500/min | - | Feed crawling follows section B | [releases API](https://docs.gitlab.com/api/releases/), [rate limits](https://docs.gitlab.com/user/gitlab_com/rate_limits/) |
+| OSV `POST api.osv.dev/v1/querybatch`, `GET /v1/vulns/{id}` | Batch returns only `id` + `modified`, in input order | 1001 queries: 400. Pages above 1000 results per query or 3000 per batch via `next_page_token`. Docs state no rate limit. 32 MiB response cap on HTTP/1.1 | None: cache details by `id` + `modified` | GHSA data CC-BY 4.0; malicious-packages Apache 2.0 | [API](https://google.github.io/osv.dev/api/), [querybatch](https://google.github.io/osv.dev/post-v1-querybatch/), [data](https://google.github.io/osv.dev/data/) |
+| CISA KEV JSON feed | 2.0 MB (218 KB gzip), 1861 entries; mirror `cisagov/kev-data` | - | `If-None-Match` gave 200; `If-Modified-Since` gave 304 | CC0; no CISA/DHS logo | [catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) |
+
+## B. robots.txt ([RFC 9309](https://www.rfc-editor.org/rfc/rfc9309))
+
+Applies to HTML and feed crawling, not to documented API hosts. Never run robots logic on API hosts (`registry.npmjs.org/robots.txt` is package metadata).
+
+| Case | Rule |
+|---|---|
+| 4xx | May crawl |
+| 5xx or unreachable | Full disallow |
+| Redirects beyond our budget of 3 | Disallow |
+| Caching | At most 24 h |
+| Parsing | At least 500 KiB |
+| Matching | Longest match wins; UA token is case-insensitive |
+| `Crawl-delay` | Not in the RFC. github.com sets 1 s: honour it |
+| github.com | Disallows `/*.atom$` and `/*/raw/`: use REST there |
+
+## C. Privacy classes (npm lockfile)
+
+First match wins.
+
+| # | Condition | Class |
+|---|---|---|
+| 1 | Workspace, link, `file:`, git or non-registry tarball | private |
+| 2 | Effective registry for the name (`@scope:registry`, else `registry`) is not `https://registry.npmjs.org/` | private |
+| 3 | Resolved host is another registry | private |
+| 4 | `resolved` missing, `inBundle`, unreadable config, `${VAR}` in registry, or tarball name mismatch | unknown |
+| 5 | Unscoped; resolved and configured on npmjs | public |
+| 6 | Scoped; same conditions | npm-only: ask npm only. 200 without auth: public. 401/403/404: private |
+
+- Effective registry: CLI/env `npm_config_*`, then project, user, global `.npmrc`. An unreadable layer gives unknown.
+- Keep only `registry` and `@scope:registry` keys. Discard other lines at parse time; never log them.
+- Aliases use the real name.
+- Only **public** goes to every provider. Private and unknown are skipped and counted; no names are sent.
+- A `registry.npmjs.org` lockfile URL alone proves nothing: npm reads it as the configured registry.
+- pnpm, Yarn, Bun: unknown until parsers exist.
+
+## D. Safe destinations
+
+| Rule | Detail |
+|---|---|
+| Scheme and port | HTTPS, port 443 |
+| Userinfo | Rejected |
+| Addresses | Reject the host if **any** resolved address is non-public |
+| Enforcement | `ureq ~3.6` custom resolver, checked on every redirect hop |
+| Proxy | `proxy(None)` explicitly. If a proxy is configured, v1 skips the network and reports coverage |
+
+Non-public ranges, from `spikes/safe-destination/src/lib.rs`:
+
+| Family | Rule |
+|---|---|
+| IPv4 blocked | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`, `168.63.129.16/32` |
+| IPv6 with embedded IPv4 (`::ffff:0:0/96`, `64:ff9b::/96`) | Judge the low 32 bits by the IPv4 rules |
+| Other IPv6 | Allowed only inside `2000::/3` |
+| IPv6 blocked inside `2000::/3` | `2001::/23`, `2001:db8::/32`, `2002::/16`, `3fff::/20` |
+
+Not proven by the spike (left to the production client):
+
+- TLS: built with `default-features = false`; tests use local HTTP.
+- Port 443: `lib.rs` does **not** enforce any port.
+- The agent builder is only used by tests.
+
+## E. Probe
+
+```
+node scripts/probe-api-contracts.mjs
+```
+
+Costs GitHub quota; not run in CI. Live result on 2026-12-22:
+
+| Contract | Result |
+|---|---|
+| npm abbreviated, npm latest | ok |
+| GitHub releases, GitHub advisories | ok |
+| OSV querybatch, OSV 1001 queries gives 400 | ok |
+| CISA KEV | ok |
+| GitLab `releases.atom` | Failed once with a connect timeout in the full run; passed when retried alone. Cause unconfirmed |
+
+## F. Unconfirmed
+
+- GitHub 304 quota cost (one run).
+- Exact OSV maximum (1001 fails; 1000 untried).
+- KEV update cadence.
+- GitLab limit enforcement.
+- npm per-IP rate.
