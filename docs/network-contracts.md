@@ -24,7 +24,7 @@ Applies to HTML and feed crawling, not to documented API hosts. Never run robots
 |---|---|
 | 4xx | May crawl |
 | 5xx or unreachable | Full disallow |
-| Redirects beyond our budget of 3 | Disallow |
+| Redirects beyond our budget of 3 | Disallow. RFC 9309 says follow at least five; 3 is a deliberate deviation |
 | Caching | At most 24 h |
 | Parsing | At least 500 KiB |
 | Matching | Longest match wins; UA token is case-insensitive |
@@ -55,7 +55,7 @@ First match wins.
 
 | Rule | Detail |
 |---|---|
-| Scheme and port | HTTPS, port 443 |
+| Scheme and port | HTTPS, port 443. The guard rejects any explicit port other than 443, on every hop; `https_only` supplies the default |
 | Userinfo | Rejected |
 | Addresses | Reject the host if **any** resolved address is non-public |
 | Enforcement | `ureq ~3.6` custom resolver, checked on every redirect hop |
@@ -72,8 +72,9 @@ Non-public ranges, from `spikes/safe-destination/src/lib.rs`:
 
 Not proven by the spike (left to the production client):
 
-- TLS: built with `default-features = false`; tests use local HTTP.
-- Port 443: `lib.rs` does **not** enforce any port.
+- TLS is untested: built with `default-features = false`; tests use local HTTP.
+- The production client must not expose the raw `Agent`: per-request config can override `https_only` and `proxy`.
+- `proxy_env_ignored` only proves something when run with `ALL_PROXY` set.
 - The agent builder is only used by tests.
 
 ## E. Probe

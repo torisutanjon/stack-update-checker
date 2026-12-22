@@ -76,7 +76,9 @@ impl<R: Resolver> Resolver for PublicOnly<R> {
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, Error> {
         let blocked = || Error::Other("blocked destination".into());
-        if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        if uri.port_u16().is_some_and(|p| p != 443)
+            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+        {
             return Err(blocked());
         }
         let addrs = self.inner.resolve(uri, config, timeout)?;
@@ -259,10 +261,8 @@ mod tests {
         let (listener_a, a) = listener();
         let a_hits = serve(
             listener_a,
-            format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://b.test:{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                b.port()
-            ),
+            "HTTP/1.1 302 Found\r\nLocation: http://b.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
         );
         let (inner, _) = fake(&[("a.test", vec![vec![a]]), ("b.test", vec![vec![b]])]);
         // The fake's call index is shared, but each host has a single repeating answer.
@@ -288,6 +288,31 @@ mod tests {
     fn numeric_host_rejected() {
         let agent = agent(guard(DefaultResolver::default(), &[]), false);
         assert_blocked(agent.get("http://2130706433/").call());
+    }
+
+    #[test]
+    fn non_443_port_rejected() {
+        let (addr, hits) = ok_server();
+        let (inner, _) = fake(&[("a.test", vec![vec![addr]])]);
+        let agent = agent(guard(inner, &[addr]), false);
+        assert_blocked(agent.get("http://a.test:8443/").call());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn redirect_to_non_443_port_rejected() {
+        let (b, b_hits) = ok_server();
+        let (listener_a, a) = listener();
+        let a_hits = serve(
+            listener_a,
+            "HTTP/1.1 302 Found\r\nLocation: http://b.test:8443/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        );
+        let (inner, _) = fake(&[("a.test", vec![vec![a]]), ("b.test", vec![vec![b]])]);
+        let agent = agent(guard(inner, &[a, b]), false);
+        assert_blocked(agent.get("http://a.test/").call());
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
