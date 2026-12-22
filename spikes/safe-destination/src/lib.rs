@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use ureq::config::Config;
@@ -7,8 +7,58 @@ use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::{Agent, Error};
 
+const BLOCKED_V4: &[(Ipv4Addr, u32)] = &[
+    (Ipv4Addr::new(0, 0, 0, 0), 8),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(192, 0, 2, 0), 24),
+    (Ipv4Addr::new(192, 88, 99, 0), 24),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+    (Ipv4Addr::new(198, 51, 100, 0), 24),
+    (Ipv4Addr::new(203, 0, 113, 0), 24),
+    (Ipv4Addr::new(224, 0, 0, 0), 4),
+    (Ipv4Addr::new(240, 0, 0, 0), 4),
+    (Ipv4Addr::new(168, 63, 129, 16), 32),
+];
+
+/// IPv4-mapped and NAT64 prefixes: the low 32 bits are the real destination.
+const EMBEDDED_V4: &[(Ipv6Addr, u32)] = &[
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+];
+
+const GLOBAL_V6: (Ipv6Addr, u32) = (Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3);
+
+const BLOCKED_V6: &[(Ipv6Addr, u32)] = &[
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
+    (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+];
+
+// Prefix lengths in the tables are all >= 1, so the shifts never overflow.
+fn in_v4(ip: Ipv4Addr, (base, prefix): (Ipv4Addr, u32)) -> bool {
+    (ip.to_bits() ^ base.to_bits()) >> (32 - prefix) == 0
+}
+
+fn in_v6(ip: Ipv6Addr, (base, prefix): (Ipv6Addr, u32)) -> bool {
+    (ip.to_bits() ^ base.to_bits()) >> (128 - prefix) == 0
+}
+
 pub fn is_public(ip: IpAddr) -> bool {
-    todo!()
+    match ip {
+        IpAddr::V4(v4) => !BLOCKED_V4.iter().any(|&net| in_v4(v4, net)),
+        IpAddr::V6(v6) if EMBEDDED_V4.iter().any(|&net| in_v6(v6, net)) => {
+            // Truncating cast keeps the low 32 bits.
+            is_public(IpAddr::V4(Ipv4Addr::from_bits(v6.to_bits() as u32)))
+        }
+        IpAddr::V6(v6) => in_v6(v6, GLOBAL_V6) && !BLOCKED_V6.iter().any(|&net| in_v6(v6, net)),
+    }
 }
 
 #[derive(Debug)]
@@ -25,17 +75,35 @@ impl<R: Resolver> Resolver for PublicOnly<R> {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, Error> {
-        // 1. authority contains '@' -> Err(Error::Other("blocked destination"))
-        // 2. addrs = self.inner.resolve(..)?
-        // 3. any addr !is_public(addr.ip()) (tests: and not in allow) -> same Err
-        // 4. Ok(addrs)
-        todo!()
+        let blocked = || Error::Other("blocked destination".into());
+        if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+            return Err(blocked());
+        }
+        let addrs = self.inner.resolve(uri, config, timeout)?;
+        let permitted = |addr: &SocketAddr| {
+            #[cfg(test)]
+            if self.allow.contains(addr) {
+                return true;
+            }
+            is_public(addr.ip())
+        };
+        if !addrs.iter().all(permitted) {
+            return Err(blocked());
+        }
+        Ok(addrs)
     }
 }
 
-// config: https_only(https_only), proxy(None), max_redirects(3), timeout_global(5s); Agent::with_parts(config, DefaultConnector::default(), guard)
+// Only the tests build an agent so far.
+#[cfg_attr(not(test), allow(dead_code))]
 fn agent<R: Resolver>(guard: PublicOnly<R>, https_only: bool) -> Agent {
-    todo!()
+    let config = Agent::config_builder()
+        .https_only(https_only)
+        .proxy(None)
+        .max_redirects(3)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build();
+    Agent::with_parts(config, DefaultConnector::default(), guard)
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+# The resolver API lives in ureq's `unversioned` module (no semver promise), hence the ~ pin.
 ureq = { version = "~3.6", default-features = false } # no TLS: tests use local http
 
 [workspace]
