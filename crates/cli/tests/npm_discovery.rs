@@ -257,10 +257,6 @@ fn lockfile_problems_keep_direct_dependencies() {
             Some(r#"{"lockfileVersion":4,"packages":{}}"#),
             Gap::LockfileVersionUnsupported,
         ),
-        (
-            Some(r#"{"lockfileVersion":1,"dependencies":{}}"#),
-            Gap::LockfileVersionUnsupported,
-        ),
         (Some(r#"{"packages":{}}"#), Gap::LockfileVersionUnsupported),
     ];
     for (lock, gap) in cases {
@@ -331,4 +327,83 @@ fn urls_and_credentials_are_not_kept() {
     let inv = run("secrets", &[(PKG, manifest), (LOCK, lock)]);
     assert_eq!(inv.dependencies.len(), 2);
     assert!(!format!("{inv:?}").contains("SECRET"));
+}
+
+#[test]
+fn v1_nested_alias_git_and_bundled() {
+    let manifest = r#"{"dependencies":{"a":"^1","x":"npm:@s/real@^1","g":"git+https://SECRET@host.test/g.git"},"devDependencies":{"d":"^2"}}"#;
+    let lock = format!(
+        r#"{{"lockfileVersion":1,"dependencies":{{
+            "a":{{"version":"1.2.3","resolved":"{a}","dependencies":{{
+                "b":{{"version":"2.0.0","bundled":true,"resolved":"{b}"}}}}}},
+            "d":{{"version":"2.1.0","dev":true}},
+            "o":{{"version":"1.0.0","dev":true,"optional":true,"resolved":false}},
+            "x":{{"version":"npm:@s/real@1.0.0","resolved":"{x}"}},
+            "g":{{"version":"git+https://SECRET@host.test/g.git#abc","from":"git+https://SECRET@host.test/g.git"}},
+            "h":{{"version":"npm:h@git+https://SECRET@host.test/h.git"}}}}}}"#,
+        a = tarball("a", "1.2.3"),
+        b = tarball("b", "2.0.0"),
+        x = tarball("@s/real", "1.0.0"),
+    );
+    let inv = run("v1_nested", &[(PKG, manifest), (LOCK, &lock)]);
+    assert_eq!(inv.gaps, []);
+    assert_eq!(inv.dependencies.len(), 7);
+
+    let a = at(&inv, "node_modules/a");
+    assert_eq!(a.version.as_deref(), Some("1.2.3"));
+    assert_eq!(a.declared.as_deref(), Some("^1"));
+    assert_eq!(
+        (a.kind, a.direct, a.origin),
+        (Kind::Prod, true, Origin::Npmjs)
+    );
+
+    let b = at(&inv, "node_modules/a/node_modules/b");
+    assert_eq!(b.name, "b");
+    assert_eq!(b.version.as_deref(), Some("2.0.0"));
+    assert_eq!((b.direct, b.origin), (false, Origin::Unproven));
+
+    assert_eq!(at(&inv, "node_modules/d").kind, Kind::Dev);
+    let o = at(&inv, "node_modules/o");
+    assert_eq!((o.kind, o.origin), (Kind::Optional, Origin::Unproven));
+
+    let x = at(&inv, "node_modules/x");
+    assert_eq!(x.name, "@s/real");
+    assert_eq!(x.alias.as_deref(), Some("x"));
+    assert_eq!(x.version.as_deref(), Some("1.0.0"));
+    assert_eq!((x.direct, x.origin), (true, Origin::Npmjs));
+
+    for location in ["node_modules/g", "node_modules/h"] {
+        let dependency = at(&inv, location);
+        assert_eq!(dependency.version, None);
+        assert_eq!(dependency.origin, Origin::Elsewhere);
+    }
+    assert!(!format!("{inv:?}").contains("SECRET"));
+}
+
+#[test]
+fn v1_drift_is_missing_entries_only() {
+    let manifest = r#"{"dependencies":{"changed":"^2","added":"^1"}}"#;
+    let lock = r#"{"lockfileVersion":1,"dependencies":{
+        "changed":{"version":"1.0.0"},"removed":{"version":"1.0.0"}}}"#;
+    let inv = run("v1_drift", &[(PKG, manifest), (LOCK, lock)]);
+    assert_eq!(inv.gaps, [Gap::Drift(vec!["added".to_owned()])]);
+
+    let inv = run(
+        "v1_empty",
+        &[(PKG, "{}"), (LOCK, r#"{"lockfileVersion":1}"#)],
+    );
+    assert_eq!(inv.gaps, []);
+    assert_eq!(inv.dependencies, []);
+}
+
+#[test]
+fn v1_deep_nesting_is_invalid_not_a_crash() {
+    let depth = 10_000;
+    let lock = format!(
+        r#"{{"lockfileVersion":1,"dependencies":{{"a":{}{{}}{}}}}}"#,
+        r#"{"dependencies":{"a":"#.repeat(depth),
+        "}}".repeat(depth)
+    );
+    let inv = run("v1_deep", &[(PKG, "{}"), (LOCK, &lock)]);
+    assert_eq!(inv.gaps, [Gap::LockfileUnusable(ReadError::Invalid)]);
 }
