@@ -206,10 +206,17 @@ fn declared(m: &Manifest) -> Declared {
 /// (real name, range), or None when the spec is not a registry spec.
 fn registry_spec<'a>(key: &'a str, spec: &'a str) -> Option<(&'a str, &'a str)> {
     let (name, range) = match spec.strip_prefix("npm:") {
-        Some(rest) => match rest.rsplit_once('@') {
-            Some((name, range)) if !name.is_empty() => (name, range),
-            _ => (rest, ""),
-        },
+        Some(rest) => {
+            let (name, range) = match rest.rsplit_once('@') {
+                Some((name, range)) if !name.is_empty() => (name, range),
+                _ => (rest, ""),
+            };
+            // a URL with credentials must not end up in the name
+            if !safe_name(name) {
+                return None;
+            }
+            (name, range)
+        }
         None => (key, spec),
     };
     let local = range.contains([':', '/', '\\'])
