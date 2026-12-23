@@ -407,3 +407,16 @@ fn v1_deep_nesting_is_invalid_not_a_crash() {
     let inv = run("v1_deep", &[(PKG, "{}"), (LOCK, &lock)]);
     assert_eq!(inv.gaps, [Gap::LockfileUnusable(ReadError::Invalid)]);
 }
+
+#[test]
+fn credentials_in_an_alias_name_are_not_kept() {
+    let manifest = r#"{"dependencies":{"y":"npm:x@git+https://SECRET@host"}}"#;
+    for files in [
+        vec![(PKG, manifest)],
+        vec![(PKG, manifest), (LOCK, EMPTY_LOCK)],
+    ] {
+        let inv = run("alias_secret", &files);
+        assert!(!format!("{inv:?}").contains("SECRET"));
+        assert_eq!(named(&inv, "y").origin, Origin::Elsewhere);
+    }
+}
