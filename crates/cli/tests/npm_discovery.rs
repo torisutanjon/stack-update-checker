@@ -1,0 +1,334 @@
+use stack_check_scan::npm::{Dependency, Gap, Inventory, Kind, Origin, ReadError, discover};
+use std::fs;
+use std::path::PathBuf;
+
+const PKG: &str = "package.json";
+const LOCK: &str = "package-lock.json";
+const EMPTY_LOCK: &str = r#"{"lockfileVersion":3,"packages":{}}"#;
+
+fn project(test_name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test_name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (file, contents) in files {
+        fs::write(dir.join(file), contents).unwrap();
+    }
+    dir
+}
+
+fn run(test_name: &str, files: &[(&str, &str)]) -> Inventory {
+    discover(&project(test_name, files)).unwrap()
+}
+
+fn at<'a>(inventory: &'a Inventory, location: &str) -> &'a Dependency {
+    inventory
+        .dependencies
+        .iter()
+        .find(|d| d.location.as_deref() == Some(location))
+        .unwrap()
+}
+
+fn named<'a>(inventory: &'a Inventory, name: &str) -> &'a Dependency {
+    inventory
+        .dependencies
+        .iter()
+        .find(|d| d.name == name)
+        .unwrap()
+}
+
+fn tarball(name: &str, version: &str) -> String {
+    let base = name.rsplit('/').next().unwrap();
+    format!("https://registry.npmjs.org/{name}/-/{base}-{version}.tgz")
+}
+
+#[test]
+fn v3_direct_transitive_and_duplicate_versions() {
+    let manifest = r#"{"dependencies":{"a":"^1"},"devDependencies":{"d":"~2"}}"#;
+    for lockfile_version in [3, 2] {
+        let lock = format!(
+            r#"{{"lockfileVersion":{lockfile_version},"packages":{{
+                "":{{"dependencies":{{"a":"^1"}},"devDependencies":{{"d":"~2"}}}},
+                "node_modules/a":{{"version":"1.2.3"}},
+                "node_modules/a/node_modules/b":{{"version":"2.0.0"}},
+                "node_modules/b":{{"version":"1.0.0"}},
+                "node_modules/d":{{"version":"2.1.0","dev":true}},
+                "node_modules/o":{{"version":"1.0.0","devOptional":true}},
+                "node_modules/p":{{"version":"1.0.0","peer":true}}}}}}"#
+        );
+        let inv = run("v3", &[(PKG, manifest), (LOCK, &lock)]);
+        assert_eq!(inv.gaps, []);
+        assert_eq!(inv.dependencies.len(), 6);
+        let a = at(&inv, "node_modules/a");
+        assert_eq!(a.version.as_deref(), Some("1.2.3"));
+        assert_eq!(a.declared.as_deref(), Some("^1"));
+        assert!(a.direct);
+        assert_eq!(a.kind, Kind::Prod);
+        let d = at(&inv, "node_modules/d");
+        assert!(d.direct);
+        assert_eq!(d.kind, Kind::Dev);
+        let nested = at(&inv, "node_modules/a/node_modules/b");
+        assert_eq!(nested.name, "b");
+        assert_eq!(nested.version.as_deref(), Some("2.0.0"));
+        assert!(!nested.direct);
+        assert_eq!(nested.declared, None);
+        assert_eq!(at(&inv, "node_modules/b").version.as_deref(), Some("1.0.0"));
+        assert_eq!(at(&inv, "node_modules/o").kind, Kind::Optional);
+        assert_eq!(at(&inv, "node_modules/p").kind, Kind::Peer);
+    }
+}
+
+#[test]
+fn alias_uses_the_real_name() {
+    let manifest = r#"{"dependencies":{"x":"npm:@s/real@^1"}}"#;
+    let lock = format!(
+        r#"{{"lockfileVersion":3,"packages":{{
+            "":{manifest},
+            "node_modules/x":{{"name":"@s/real","version":"1.0.0","resolved":"{}"}}}}}}"#,
+        tarball("@s/real", "1.0.0")
+    );
+    let inv = run("alias", &[(PKG, manifest), (LOCK, &lock)]);
+    assert_eq!(inv.gaps, []);
+    let x = at(&inv, "node_modules/x");
+    assert_eq!(x.name, "@s/real");
+    assert_eq!(x.alias.as_deref(), Some("x"));
+    assert_eq!(x.declared.as_deref(), Some("^1"));
+    assert_eq!(x.origin, Origin::Npmjs);
+
+    let unlocked = run("alias_unlocked", &[(PKG, manifest)]);
+    let x = named(&unlocked, "@s/real");
+    assert_eq!(x.alias.as_deref(), Some("x"));
+    assert_eq!(x.declared.as_deref(), Some("^1"));
+}
+
+#[test]
+fn only_an_exact_npmjs_tarball_is_npmjs() {
+    use Origin::{Elsewhere, Npmjs, Unproven};
+    let exact = format!(r#""{}""#, tarball("a", "1.0.0"));
+    let cases: [(&str, String, &str, Origin); 13] = [
+        ("a", exact.clone(), "", Npmjs),
+        (
+            "@s/a",
+            format!(r#""{}""#, tarball("@s/a", "1.0.0")),
+            "",
+            Npmjs,
+        ),
+        (
+            "a",
+            r#""https://npm.corp.test/a/-/a-1.0.0.tgz""#.into(),
+            "",
+            Elsewhere,
+        ),
+        (
+            "a",
+            r#""git+ssh://git@github.com/o/a.git#abc""#.into(),
+            "",
+            Elsewhere,
+        ),
+        ("a", r#""file:../a""#.into(), "", Elsewhere),
+        (
+            "a",
+            r#""https://t@registry.npmjs.org/a/-/a-1.0.0.tgz""#.into(),
+            "",
+            Elsewhere,
+        ),
+        ("a", "null".into(), "", Unproven),
+        ("a", "false".into(), "", Unproven),
+        ("a", exact.clone(), r#","inBundle":true"#, Unproven),
+        (
+            "a",
+            r#""http://registry.npmjs.org/a/-/a-1.0.0.tgz""#.into(),
+            "",
+            Unproven,
+        ),
+        ("a", format!(r#""{}""#, tarball("b", "1.0.0")), "", Unproven),
+        (
+            "a",
+            format!(r#""{}?x=1""#, tarball("a", "1.0.0")),
+            "",
+            Unproven,
+        ),
+        (
+            "a\\u0007",
+            format!(r#""{}""#, tarball("a\\u0007", "1.0.0")),
+            "",
+            Unproven,
+        ),
+    ];
+    for (name, resolved, extra, expected) in cases {
+        let lock = format!(
+            r#"{{"lockfileVersion":3,"packages":{{
+                "node_modules/{name}":{{"version":"1.0.0","resolved":{resolved}{extra}}}}}}}"#
+        );
+        let inv = run("origin", &[(PKG, "{}"), (LOCK, &lock)]);
+        assert_eq!(inv.gaps, [], "{name} {resolved}");
+        assert_eq!(
+            inv.dependencies[0].origin, expected,
+            "{name} {resolved}{extra}"
+        );
+    }
+}
+
+#[test]
+fn non_registry_spec_overrides_npmjs_origin() {
+    let manifest = r#"{"dependencies":{"a":"file:../a"}}"#;
+    let lock = format!(
+        r#"{{"lockfileVersion":3,"packages":{{
+            "":{manifest},
+            "node_modules/a":{{"version":"1.0.0","resolved":"{}"}}}}}}"#,
+        tarball("a", "1.0.0")
+    );
+    let inv = run("override", &[(PKG, manifest), (LOCK, &lock)]);
+    let a = named(&inv, "a");
+    assert_eq!(a.origin, Origin::Elsewhere);
+    assert_eq!(a.declared, None);
+
+    for spec in ["user/repo", "./a", "a.tgz", "a.tar.gz", "a.tar", "..\\\\a"] {
+        let manifest = format!(r#"{{"dependencies":{{"a":"{spec}"}}}}"#);
+        let inv = run("override_unlocked", &[(PKG, &manifest)]);
+        assert_eq!(named(&inv, "a").origin, Origin::Elsewhere, "{spec}");
+        assert_eq!(named(&inv, "a").declared, None, "{spec}");
+    }
+}
+
+#[test]
+fn links_and_workspaces_are_elsewhere() {
+    let manifest = r#"{"workspaces":["packages/*"],"dependencies":{"out":"file:../out"}}"#;
+    let lock = r#"{"lockfileVersion":3,"packages":{
+        "":{"workspaces":["packages/*"],"dependencies":{"out":"file:../out"}},
+        "../out":{"name":"out","version":"3.0.0"},
+        "node_modules/out":{"resolved":"../out","link":true},
+        "packages/w":{"name":"w","version":"1.0.0"},
+        "node_modules/w":{"resolved":"packages/w","link":true}}}"#;
+    let inv = run("links", &[(PKG, manifest), (LOCK, lock)]);
+    assert_eq!(inv.gaps, [Gap::Workspaces]);
+    assert_eq!(inv.dependencies.len(), 2);
+    for (name, version) in [("out", "3.0.0"), ("w", "1.0.0")] {
+        let d = named(&inv, name);
+        assert_eq!(d.version.as_deref(), Some(version));
+        assert_eq!(d.origin, Origin::Elsewhere);
+    }
+    assert!(named(&inv, "out").direct);
+    assert!(!named(&inv, "w").direct);
+}
+
+#[test]
+fn drift_is_reported() {
+    let manifest =
+        r#"{"dependencies":{"changed":"^2","added":"^1"},"devDependencies":{"same":"^1"}}"#;
+    let lock = r#"{"lockfileVersion":3,"packages":{
+        "":{"dependencies":{"changed":"^1","removed":"^1"},"devDependencies":{"same":"^1"}},
+        "node_modules/changed":{"version":"1.0.0"},
+        "node_modules/removed":{"version":"1.0.0"},
+        "node_modules/same":{"version":"1.0.0","dev":true}}}"#;
+    let inv = run("drift", &[(PKG, manifest), (LOCK, lock)]);
+    let names = ["added", "changed", "removed"].map(String::from).to_vec();
+    assert_eq!(inv.gaps, [Gap::Drift(names)]);
+    let added = named(&inv, "added");
+    assert_eq!(added.version, None);
+    assert_eq!(added.location, None);
+    assert_eq!(added.origin, Origin::Unproven);
+    assert!(added.direct);
+    assert!(!named(&inv, "removed").direct);
+
+    let manifest = r#"{"optionalDependencies":{"o":"^1"},"peerDependencies":{"p":"^1"}}"#;
+    let lock = format!(r#"{{"lockfileVersion":3,"packages":{{"":{manifest}}}}}"#);
+    let inv = run("no_drift", &[(PKG, manifest), (LOCK, &lock)]);
+    assert_eq!(inv.gaps, []);
+    assert_eq!(named(&inv, "o").kind, Kind::Optional);
+    assert_eq!(named(&inv, "p").kind, Kind::Peer);
+}
+
+#[test]
+fn lockfile_problems_keep_direct_dependencies() {
+    let manifest = r#"{"dependencies":{"a":"^1"}}"#;
+    let invalid = Gap::LockfileUnusable(ReadError::Invalid);
+    let cases = [
+        (None, Gap::LockfileMissing),
+        (Some("{"), invalid),
+        (
+            Some("<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> b\n"),
+            Gap::LockfileUnusable(ReadError::Invalid),
+        ),
+        (
+            Some(r#"{"lockfileVersion":3}"#),
+            Gap::LockfileUnusable(ReadError::Invalid),
+        ),
+        (
+            Some(r#"{"lockfileVersion":4,"packages":{}}"#),
+            Gap::LockfileVersionUnsupported,
+        ),
+        (
+            Some(r#"{"lockfileVersion":1,"dependencies":{}}"#),
+            Gap::LockfileVersionUnsupported,
+        ),
+        (Some(r#"{"packages":{}}"#), Gap::LockfileVersionUnsupported),
+    ];
+    for (lock, gap) in cases {
+        let mut files = vec![(PKG, manifest)];
+        files.extend(lock.map(|l| (LOCK, l)));
+        let inv = run("lock_problems", &files);
+        assert_eq!(inv.gaps, [gap], "{lock:?}");
+        assert_eq!(inv.dependencies.len(), 1);
+        let a = named(&inv, "a");
+        assert!(a.direct);
+        assert_eq!(a.version, None);
+        assert_eq!(a.declared.as_deref(), Some("^1"));
+    }
+}
+
+#[test]
+fn shrinkwrap_wins_even_when_corrupt() {
+    let manifest = r#"{"dependencies":{"a":"^1"}}"#;
+    let lock = r#"{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0"}}}"#;
+    let inv = run(
+        "shrinkwrap",
+        &[(PKG, manifest), (LOCK, lock), ("npm-shrinkwrap.json", "{")],
+    );
+    assert_eq!(inv.gaps, [Gap::LockfileUnusable(ReadError::Invalid)]);
+    assert_eq!(named(&inv, "a").version, None);
+}
+
+#[test]
+fn other_lockfiles_are_reported() {
+    let inv = run(
+        "other",
+        &[(PKG, "{}"), (LOCK, EMPTY_LOCK), ("yarn.lock", "")],
+    );
+    assert_eq!(inv.gaps, [Gap::OtherLockfile("yarn.lock")]);
+}
+
+#[test]
+fn manifest_errors() {
+    let err = |dir: PathBuf| discover(&dir).unwrap_err();
+    assert_eq!(err(project("no_manifest", &[])), ReadError::Missing);
+    assert_eq!(err(project("bad", &[(PKG, "{")])), ReadError::Invalid);
+
+    let dir = project("manifest_dir", &[]);
+    fs::create_dir(dir.join(PKG)).unwrap();
+    assert_eq!(err(dir), ReadError::Unreadable);
+
+    let dir = project("manifest_huge", &[]);
+    let file = fs::File::create(dir.join(PKG)).unwrap();
+    file.set_len(32 * 1024 * 1024 + 1).unwrap();
+    assert_eq!(err(dir), ReadError::TooLarge);
+}
+
+#[test]
+fn bom_and_zero_dependencies() {
+    let lock = format!("\u{feff}{EMPTY_LOCK}");
+    let inv = run("bom", &[(PKG, "\u{feff}{}"), (LOCK, &lock)]);
+    assert_eq!(inv.dependencies, []);
+    assert_eq!(inv.gaps, []);
+}
+
+#[test]
+fn urls_and_credentials_are_not_kept() {
+    let manifest = r#"{"dependencies":{"g":"git+https://SECRET@host.test/g.git"}}"#;
+    let lock = r#"{"lockfileVersion":3,"packages":{
+        "":{"dependencies":{"g":"git+https://SECRET@host.test/old.git"}},
+        "node_modules/g":{"version":"1.0.0","resolved":"git+https://SECRET@host.test/g.git"},
+        "node_modules/h":{"version":"1.0.0","resolved":"https://SECRET@host.test/h.tgz"}}}"#;
+    let inv = run("secrets", &[(PKG, manifest), (LOCK, lock)]);
+    assert_eq!(inv.dependencies.len(), 2);
+    assert!(!format!("{inv:?}").contains("SECRET"));
+}
