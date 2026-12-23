@@ -81,6 +81,22 @@ struct Lockfile<'a> {
     lockfile_version: Option<u64>,
     #[serde(borrow)]
     packages: Option<BTreeMap<String, &'a RawValue>>,
+    // version 1 only; v2 repeats it for npm 6 and it is ignored there
+    #[serde(borrow)]
+    dependencies: Option<BTreeMap<String, &'a RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct V1Entry {
+    version: Option<String>,
+    resolved: Option<Value>,
+    #[serde(default)]
+    bundled: bool,
+    #[serde(default)]
+    dev: bool,
+    #[serde(default)]
+    optional: bool,
+    dependencies: Option<BTreeMap<String, V1Entry>>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +225,16 @@ fn parse_lock(bytes: &[u8]) -> Result<(Vec<Dependency>, Option<Declared>), Gap> 
     let lockfile: Lockfile = parse(bytes).map_err(invalid)?;
 
     let packages = match lockfile.lockfile_version {
+        Some(1) => {
+            let mut entries = BTreeMap::new();
+            for (key, raw) in lockfile.dependencies.unwrap_or_default() {
+                let entry: V1Entry = parse(raw.get().as_bytes()).map_err(invalid)?;
+                entries.insert(key, entry);
+            }
+            let mut dependencies = Vec::new();
+            walk_v1("", entries, &mut dependencies);
+            return Ok((dependencies, None));
+        }
         Some(2 | 3) => lockfile
             .packages
             .ok_or(Gap::LockfileUnusable(ReadError::Invalid))?,
@@ -274,6 +300,52 @@ fn parse_lock(bytes: &[u8]) -> Result<(Vec<Dependency>, Option<Declared>), Gap> 
         });
     }
     Ok((dependencies, root))
+}
+
+fn walk_v1(prefix: &str, entries: BTreeMap<String, V1Entry>, out: &mut Vec<Dependency>) {
+    for (key, entry) in entries {
+        let location = format!("{prefix}node_modules/{key}");
+        let resolved = entry.resolved.as_ref().and_then(Value::as_str);
+        let version = entry.version.as_deref();
+        // checked parts only: a URL after "npm:" must not end up in the name
+        let aliased = version
+            .and_then(|v| v.strip_prefix("npm:")?.rsplit_once('@'))
+            .filter(|(name, version)| safe_name(name) && safe_version(version));
+        let (name, version, origin) = match (aliased, version) {
+            (Some((name, version)), _) => (
+                name,
+                Some(version),
+                origin(name, Some(version), resolved, entry.bundled),
+            ),
+            // may be a URL with credentials
+            (None, Some(v)) if v.contains(':') => (key.as_str(), None, Origin::Elsewhere),
+            _ => (
+                key.as_str(),
+                version,
+                origin(&key, version, resolved, entry.bundled),
+            ),
+        };
+        out.push(Dependency {
+            name: name.to_owned(),
+            alias: (key != name).then(|| key.clone()),
+            declared: None,
+            version: version.map(str::to_owned),
+            kind: if entry.optional {
+                Kind::Optional
+            } else if entry.dev {
+                Kind::Dev
+            } else {
+                Kind::Prod
+            },
+            direct: false,
+            location: Some(location.clone()),
+            origin,
+        });
+        // serde_json's 128-level limit bounds the depth
+        if let Some(children) = entry.dependencies {
+            walk_v1(&format!("{location}/"), children, out);
+        }
+    }
 }
 
 fn origin(name: &str, version: Option<&str>, resolved: Option<&str>, bundled: bool) -> Origin {
