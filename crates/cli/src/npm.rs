@@ -44,6 +44,8 @@ pub enum Gap {
     OtherLockfile(&'static str),
     Workspaces,
     Drift(Vec<String>),
+    InstalledUnknown,
+    InstalledDiffers(usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,11 +154,49 @@ pub fn discover(dir: &Path) -> Result<Inventory, ReadError> {
         (Vec::new(), None)
     });
 
+    // before mark_direct, which overwrites kind
+    if locked {
+        gaps.extend(installed_gap(dir, &dependencies));
+    }
+
     let drift = mark_direct(&mut dependencies, &declared, root.as_ref());
     if locked && !drift.is_empty() {
         gaps.push(Gap::Drift(drift));
     }
     Ok(Inventory { dependencies, gaps })
+}
+
+/// Compares what npm installed with the project lockfile.
+// ponytail: trusts npm's hidden lockfile; npm also checks folder mtimes, add if stale reports appear
+fn installed_gap(dir: &Path, locked: &[Dependency]) -> Option<Gap> {
+    let Ok((installed, _)) = read(&dir.join("node_modules/.package-lock.json"))
+        .map_err(Gap::LockfileUnusable)
+        .and_then(|bytes| parse_lock(&bytes))
+    else {
+        return Some(Gap::InstalledUnknown);
+    };
+    let mut installed: HashMap<Option<&str>, Option<&str>> = installed
+        .iter()
+        .map(|dep| (dep.location.as_deref(), dep.version.as_deref()))
+        .collect();
+    let mut differences = 0;
+    for dep in locked {
+        match installed.remove(&dep.location.as_deref()) {
+            // a version may be unknown: a git entry, or a link target npm leaves out
+            Some(version) => {
+                if version
+                    .zip(dep.version.as_deref())
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    differences += 1;
+                }
+            }
+            None if dep.kind != Kind::Optional => differences += 1,
+            None => {}
+        }
+    }
+    differences += installed.len();
+    (differences > 0).then_some(Gap::InstalledDiffers(differences))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, ReadError> {
