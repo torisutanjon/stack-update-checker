@@ -185,7 +185,15 @@ fn non_registry_spec_overrides_npmjs_origin() {
     assert_eq!(a.origin, Origin::Elsewhere);
     assert_eq!(a.declared, None);
 
-    for spec in ["user/repo", "./a", "a.tgz", "a.tar.gz", "a.tar", "..\\\\a"] {
+    for spec in [
+        "user/repo",
+        "./a",
+        "a.tgz",
+        "a.tar.gz",
+        "a.tar",
+        "private.TGZ",
+        "..\\\\a",
+    ] {
         let manifest = format!(r#"{{"dependencies":{{"a":"{spec}"}}}}"#);
         let inv = run("override_unlocked", &[(PKG, &manifest)]);
         assert_eq!(named(&inv, "a").origin, Origin::Elsewhere, "{spec}");
@@ -415,6 +423,46 @@ fn v1_deep_nesting_is_invalid_not_a_crash() {
     );
     let inv = run("v1_deep", &[(PKG, "{}"), (LOCK, &lock)]);
     assert_eq!(inv.gaps, [Gap::LockfileUnusable(ReadError::Invalid)]);
+}
+
+#[test]
+fn v1_nesting_of_55_levels_is_accepted() {
+    let depth = 54;
+    let lock = format!(
+        r#"{{"lockfileVersion":1,"dependencies":{{"a":{}{{}}{}}}}}"#,
+        r#"{"dependencies":{"a":"#.repeat(depth),
+        "}}".repeat(depth)
+    );
+    let inv = run("v1_levels", &[(PKG, "{}"), (LOCK, &lock)]);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
+    assert_eq!(inv.dependencies.len(), 55);
+}
+
+// 500 KB copied 70 times: just over the 32 MiB budget from a lockfile of about 500 KB
+#[test]
+fn v1_copied_locations_are_bounded() {
+    let long = "a".repeat(500_000);
+    let children = (0..70)
+        .map(|i| format!(r#""c{i}":{{}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let lock = format!(
+        r#"{{"lockfileVersion":1,"dependencies":{{"{long}":{{"dependencies":{{{children}}}}}}}}}"#
+    );
+    let inv = run("v1_amplified", &[(PKG, "{}"), (LOCK, &lock)]);
+    assert_eq!(inv.gaps, [Gap::LockfileUnusable(ReadError::TooLarge)]);
+}
+
+#[test]
+fn copied_link_targets_are_bounded() {
+    let long = "a".repeat(500_000);
+    let links = (0..70)
+        .map(|i| format!(r#""node_modules/l{i}":{{"link":true,"resolved":"t"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let lock = packages(&format!(r#""t":{{"name":"{long}"}},{links}"#));
+    let inv = run("link_amplified", &[(PKG, "{}"), (LOCK, &lock)]);
+    assert_eq!(inv.gaps, [Gap::LockfileUnusable(ReadError::TooLarge)]);
 }
 
 #[test]
