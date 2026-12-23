@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 const PKG: &str = "package.json";
 const LOCK: &str = "package-lock.json";
+const INSTALLED: &str = "node_modules/.package-lock.json";
 const EMPTY_LOCK: &str = r#"{"lockfileVersion":3,"packages":{}}"#;
 
 fn project(test_name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -11,7 +12,9 @@ fn project(test_name: &str, files: &[(&str, &str)]) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     for (file, contents) in files {
-        fs::write(dir.join(file), contents).unwrap();
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
     }
     dir
 }
@@ -56,7 +59,7 @@ fn v3_direct_transitive_and_duplicate_versions() {
                 "node_modules/p":{{"version":"1.0.0","peer":true}}}}}}"#
         );
         let inv = run("v3", &[(PKG, manifest), (LOCK, &lock)]);
-        assert_eq!(inv.gaps, []);
+        assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
         assert_eq!(inv.dependencies.len(), 6);
         let a = at(&inv, "node_modules/a");
         assert_eq!(a.version.as_deref(), Some("1.2.3"));
@@ -87,7 +90,7 @@ fn alias_uses_the_real_name() {
         tarball("@s/real", "1.0.0")
     );
     let inv = run("alias", &[(PKG, manifest), (LOCK, &lock)]);
-    assert_eq!(inv.gaps, []);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
     let x = at(&inv, "node_modules/x");
     assert_eq!(x.name, "@s/real");
     assert_eq!(x.alias.as_deref(), Some("x"));
@@ -160,7 +163,7 @@ fn only_an_exact_npmjs_tarball_is_npmjs() {
                 "node_modules/{name}":{{"version":"1.0.0","resolved":{resolved}{extra}}}}}}}"#
         );
         let inv = run("origin", &[(PKG, "{}"), (LOCK, &lock)]);
-        assert_eq!(inv.gaps, [], "{name} {resolved}");
+        assert_eq!(inv.gaps, [Gap::InstalledUnknown], "{name} {resolved}");
         assert_eq!(
             inv.dependencies[0].origin, expected,
             "{name} {resolved}{extra}"
@@ -200,7 +203,7 @@ fn links_and_workspaces_are_elsewhere() {
         "packages/w":{"name":"w","version":"1.0.0"},
         "node_modules/w":{"resolved":"packages/w","link":true}}}"#;
     let inv = run("links", &[(PKG, manifest), (LOCK, lock)]);
-    assert_eq!(inv.gaps, [Gap::Workspaces]);
+    assert_eq!(inv.gaps, [Gap::Workspaces, Gap::InstalledUnknown]);
     assert_eq!(inv.dependencies.len(), 2);
     for (name, version) in [("out", "3.0.0"), ("w", "1.0.0")] {
         let d = named(&inv, name);
@@ -222,7 +225,7 @@ fn drift_is_reported() {
         "node_modules/same":{"version":"1.0.0","dev":true}}}"#;
     let inv = run("drift", &[(PKG, manifest), (LOCK, lock)]);
     let names = ["added", "changed", "removed"].map(String::from).to_vec();
-    assert_eq!(inv.gaps, [Gap::Drift(names)]);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown, Gap::Drift(names)]);
     let added = named(&inv, "added");
     assert_eq!(added.version, None);
     assert_eq!(added.location, None);
@@ -233,7 +236,7 @@ fn drift_is_reported() {
     let manifest = r#"{"optionalDependencies":{"o":"^1"},"peerDependencies":{"p":"^1"}}"#;
     let lock = format!(r#"{{"lockfileVersion":3,"packages":{{"":{manifest}}}}}"#);
     let inv = run("no_drift", &[(PKG, manifest), (LOCK, &lock)]);
-    assert_eq!(inv.gaps, []);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
     assert_eq!(named(&inv, "o").kind, Kind::Optional);
     assert_eq!(named(&inv, "p").kind, Kind::Peer);
 }
@@ -290,7 +293,10 @@ fn other_lockfiles_are_reported() {
         "other",
         &[(PKG, "{}"), (LOCK, EMPTY_LOCK), ("yarn.lock", "")],
     );
-    assert_eq!(inv.gaps, [Gap::OtherLockfile("yarn.lock")]);
+    assert_eq!(
+        inv.gaps,
+        [Gap::OtherLockfile("yarn.lock"), Gap::InstalledUnknown]
+    );
 }
 
 #[test]
@@ -314,7 +320,7 @@ fn bom_and_zero_dependencies() {
     let lock = format!("\u{feff}{EMPTY_LOCK}");
     let inv = run("bom", &[(PKG, "\u{feff}{}"), (LOCK, &lock)]);
     assert_eq!(inv.dependencies, []);
-    assert_eq!(inv.gaps, []);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
 }
 
 #[test]
@@ -346,7 +352,7 @@ fn v1_nested_alias_git_and_bundled() {
         x = tarball("@s/real", "1.0.0"),
     );
     let inv = run("v1_nested", &[(PKG, manifest), (LOCK, &lock)]);
-    assert_eq!(inv.gaps, []);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
     assert_eq!(inv.dependencies.len(), 7);
 
     let a = at(&inv, "node_modules/a");
@@ -386,13 +392,16 @@ fn v1_drift_is_missing_entries_only() {
     let lock = r#"{"lockfileVersion":1,"dependencies":{
         "changed":{"version":"1.0.0"},"removed":{"version":"1.0.0"}}}"#;
     let inv = run("v1_drift", &[(PKG, manifest), (LOCK, lock)]);
-    assert_eq!(inv.gaps, [Gap::Drift(vec!["added".to_owned()])]);
+    assert_eq!(
+        inv.gaps,
+        [Gap::InstalledUnknown, Gap::Drift(vec!["added".to_owned()])]
+    );
 
     let inv = run(
         "v1_empty",
         &[(PKG, "{}"), (LOCK, r#"{"lockfileVersion":1}"#)],
     );
-    assert_eq!(inv.gaps, []);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
     assert_eq!(inv.dependencies, []);
 }
 
@@ -419,4 +428,78 @@ fn credentials_in_an_alias_name_are_not_kept() {
         assert!(!format!("{inv:?}").contains("SECRET"));
         assert_eq!(named(&inv, "y").origin, Origin::Elsewhere);
     }
+}
+
+fn installed_gaps(test_name: &str, lock: &str, installed: &str) -> Vec<Gap> {
+    run(
+        test_name,
+        &[(PKG, "{}"), (LOCK, lock), (INSTALLED, installed)],
+    )
+    .gaps
+}
+
+fn packages(entries: &str) -> String {
+    format!(r#"{{"lockfileVersion":3,"packages":{{{entries}}}}}"#)
+}
+
+#[test]
+fn installed_matches() {
+    // npm's hidden lockfile has no "" root and omits link targets outside node_modules
+    let lock = packages(
+        r#""":{},"../out":{"name":"out","version":"3.0.0"},
+        "node_modules/out":{"resolved":"../out","link":true},
+        "node_modules/a":{"version":"1.0.0"}"#,
+    );
+    let installed = packages(
+        r#""node_modules/out":{"resolved":"../out","link":true},
+        "node_modules/a":{"version":"1.0.0"}"#,
+    );
+    assert_eq!(installed_gaps("installed_matches", &lock, &installed), []);
+
+    let v1 = r#"{"lockfileVersion":1,"dependencies":{"a":{"version":"1.0.0",
+        "dependencies":{"b":{"version":"2.0.0"}}}}}"#;
+    let installed = packages(
+        r#""node_modules/a":{"version":"1.0.0"},
+        "node_modules/a/node_modules/b":{"version":"2.0.0"}"#,
+    );
+    assert_eq!(installed_gaps("installed_matches_v1", v1, &installed), []);
+}
+
+#[test]
+fn missing_optional_is_not_a_difference() {
+    let lock = packages(r#""node_modules/o":{"version":"1.0.0","optional":true}"#);
+    assert_eq!(
+        installed_gaps("installed_optional", &lock, &packages("")),
+        []
+    );
+    // direct, so mark_direct would report the kind from package.json instead
+    let manifest = r#"{"dependencies":{"o":"^1"}}"#;
+    let lock = packages(
+        r#""":{"dependencies":{"o":"^1"}},"node_modules/o":{"version":"1.0.0","optional":true}"#,
+    );
+    let files = [(PKG, manifest), (LOCK, &lock), (INSTALLED, &packages(""))];
+    assert_eq!(run("installed_optional_direct", &files).gaps, []);
+}
+
+#[test]
+fn installed_version_differs() {
+    let lock =
+        packages(r#""node_modules/a":{"version":"1.0.0"},"node_modules/gone":{"version":"1.0.0"}"#);
+    let installed = packages(
+        r#""node_modules/a":{"version":"1.0.1"},"node_modules/extra":{"version":"1.0.0"}"#,
+    );
+    assert_eq!(
+        installed_gaps("installed_differs", &lock, &installed),
+        [Gap::InstalledDiffers(3)]
+    );
+}
+
+#[test]
+fn no_node_modules_is_unknown() {
+    let inv = run("installed_absent", &[(PKG, "{}"), (LOCK, EMPTY_LOCK)]);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
+    assert_eq!(
+        installed_gaps("installed_corrupt", EMPTY_LOCK, "{"),
+        [Gap::InstalledUnknown]
+    );
 }
