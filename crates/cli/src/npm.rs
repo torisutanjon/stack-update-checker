@@ -259,11 +259,13 @@ fn registry_spec<'a>(key: &'a str, spec: &'a str) -> Option<(&'a str, &'a str)> 
         }
         None => (key, spec),
     };
+    // npm matches the archive suffix in any case
+    let lower = range.to_ascii_lowercase();
     let local = range.contains([':', '/', '\\'])
         || range.starts_with('.')
         || [".tgz", ".tar.gz", ".tar"]
             .iter()
-            .any(|suffix| range.ends_with(suffix));
+            .any(|suffix| lower.ends_with(suffix));
     (!local).then_some((name, range))
 }
 
@@ -279,7 +281,7 @@ fn parse_lock(bytes: &[u8]) -> Result<(Vec<Dependency>, Option<Declared>), Gap> 
                 entries.insert(key, entry);
             }
             let mut dependencies = Vec::new();
-            walk_v1("", entries, &mut dependencies);
+            walk_v1("", entries, &mut dependencies, &mut 0)?;
             return Ok((dependencies, None));
         }
         Some(2 | 3) => lockfile
@@ -305,6 +307,7 @@ fn parse_lock(bytes: &[u8]) -> Result<(Vec<Dependency>, Option<Declared>), Gap> 
         .collect();
 
     let mut dependencies = Vec::new();
+    let mut total = 0;
     for (key, entry) in &entries {
         let Some((_, local)) = key.rsplit_once("node_modules/") else {
             continue;
@@ -323,9 +326,19 @@ fn parse_lock(bytes: &[u8]) -> Result<(Vec<Dependency>, Option<Declared>), Gap> 
         let version = target
             .and_then(|t| t.version.as_deref())
             .or(entry.version.as_deref());
+        let alias = (local != name).then_some(local);
+        charge(
+            &mut total,
+            [
+                name.len(),
+                alias.map_or(0, str::len),
+                version.map_or(0, str::len),
+                key.len(),
+            ],
+        )?;
         dependencies.push(Dependency {
             name: name.to_owned(),
-            alias: (local != name).then(|| local.to_owned()),
+            alias: alias.map(str::to_owned),
             declared: None,
             version: version.map(str::to_owned),
             kind: if entry.optional || entry.dev_optional {
@@ -349,9 +362,22 @@ fn parse_lock(bytes: &[u8]) -> Result<(Vec<Dependency>, Option<Declared>), Gap> 
     Ok((dependencies, root))
 }
 
-fn walk_v1(prefix: &str, entries: BTreeMap<String, V1Entry>, out: &mut Vec<Dependency>) {
+/// Bytes of name + alias + version + location copied into the inventory, shared by v1 and v2/v3.
+fn charge(total: &mut usize, parts: [usize; 4]) -> Result<(), Gap> {
+    *total = parts.into_iter().fold(*total, usize::saturating_add);
+    if *total > MAX_BYTES as usize {
+        return Err(Gap::LockfileUnusable(ReadError::TooLarge));
+    }
+    Ok(())
+}
+
+fn walk_v1(
+    prefix: &str,
+    entries: BTreeMap<String, V1Entry>,
+    out: &mut Vec<Dependency>,
+    total: &mut usize,
+) -> Result<(), Gap> {
     for (key, entry) in entries {
-        let location = format!("{prefix}node_modules/{key}");
         let resolved = entry.resolved.as_ref().and_then(Value::as_str);
         let version = entry.version.as_deref();
         // checked parts only: a URL after "npm:" must not end up in the name
@@ -372,9 +398,20 @@ fn walk_v1(prefix: &str, entries: BTreeMap<String, V1Entry>, out: &mut Vec<Depen
                 origin(&key, version, resolved, entry.bundled),
             ),
         };
+        let alias = (key != name).then_some(key.as_str());
+        charge(
+            total,
+            [
+                name.len(),
+                alias.map_or(0, str::len),
+                version.map_or(0, str::len),
+                prefix.len() + "node_modules/".len() + key.len(),
+            ],
+        )?;
+        let location = format!("{prefix}node_modules/{key}");
         out.push(Dependency {
             name: name.to_owned(),
-            alias: (key != name).then(|| key.clone()),
+            alias: alias.map(str::to_owned),
             declared: None,
             version: version.map(str::to_owned),
             kind: if entry.optional {
@@ -390,9 +427,10 @@ fn walk_v1(prefix: &str, entries: BTreeMap<String, V1Entry>, out: &mut Vec<Depen
         });
         // serde_json's 128-level limit bounds the depth
         if let Some(children) = entry.dependencies {
-            walk_v1(&format!("{location}/"), children, out);
+            walk_v1(&format!("{location}/"), children, out, total)?;
         }
     }
+    Ok(())
 }
 
 fn origin(name: &str, version: Option<&str>, resolved: Option<&str>, bundled: bool) -> Origin {
