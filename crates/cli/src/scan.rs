@@ -1,6 +1,7 @@
 //! One launch: decide whether a scan is due, run it, return the text to show.
 
 use crate::cache::{self, COOLDOWN, Cache, Start, TTL};
+use crate::config::Config;
 use crate::github;
 use crate::kev::Kev;
 use crate::net;
@@ -24,7 +25,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-const WORKERS: usize = 8; // net.rs limits requests per host, the total and the time
 const NO_CACHE: &str = "[stack-check] No usable cache directory; scan skipped.\n";
 const SOURCES_TTL: u64 = 7 * 24 * 60 * 60;
 const GITHUB: &str = "api.github.com";
@@ -49,18 +49,23 @@ pub trait Fetch: Sync {
 pub fn run(
     dir: &Path,
     env: &[(OsString, OsString)],
+    config: &Config,
     color: bool,
     now: impl Fn() -> u64,
     fetch: impl Fetch,
 ) -> String {
+    if !config.enabled {
+        return String::new();
+    }
     // a workspace member shares the lockfile and settings of its root
     let dir = npm::root(dir);
     let dir = dir.as_path();
-    let Some(cache) = cache::root(env).and_then(|root| Cache::new(root, dir).ok()) else {
+    let Some(mut cache) = cache::root(env).and_then(|root| Cache::new(root, dir).ok()) else {
         return NO_CACHE.to_owned();
     };
+    (cache.ttl, cache.workers) = (config.ttl, config.workers);
     // before discover: a change made during the scan must not look fresh
-    let registries = Registries::load(dir, env.iter().cloned());
+    let registries = Registries::load(dir, env.iter().cloned(), config.npm_registry);
     let fingerprint = cache::fingerprint(dir, &registries);
     let lock = match cache.start(&fingerprint, now()) {
         Start::Fresh | Start::Busy => return String::new(),
@@ -74,10 +79,11 @@ pub fn run(
     let Ok(inventory) = npm::discover(dir) else {
         return "[stack-check] package.json could not be read; nothing was checked.\n".to_owned();
     };
-    let report = check(&inventory, &registries, &cache, &now, &fetch);
+    let mut report = check(&inventory, &registries, &cache, &now, &fetch, config);
+    report.hide(config.minimum, &config.ignore);
     // unsaved state only means the next launch scans again
     let _ = cache.finish(lock, &fingerprint, now(), report.retry);
-    report.render(color)
+    report.render(color && config.colors)
 }
 
 /// GitHub counts requests per address: a limit holds for every project here.
@@ -130,10 +136,19 @@ fn check(
     cache: &Cache,
     now: &impl Fn() -> u64,
     fetch: &impl Fetch,
+    config: &Config,
 ) -> Report {
     // first: advisories matter most when the request budget runs out
     let github = Github::load(cache, now());
-    let survey = security::survey(inventory, registries, cache, now, fetch, &github);
+    let survey = security::survey(
+        inventory,
+        registries,
+        cache,
+        now,
+        fetch,
+        &github,
+        config.transitive,
+    );
     let mut findings = Vec::new();
     let mut fresh = Vec::new(); // findings from current registry data, by index
     let mut checked = 0;
@@ -143,7 +158,16 @@ fn check(
     let (mut wait, mut proxied) = (0, false);
 
     let mut wanted: Vec<(&Dependency, NpmName)> = Vec::new();
-    for dep in inventory.dependencies.iter().filter(|dep| dep.direct) {
+    let released = |dep: &&Dependency| match dep.kind {
+        Kind::Dev => config.dev,
+        _ => config.direct,
+    };
+    for dep in inventory
+        .dependencies
+        .iter()
+        .filter(|dep| dep.direct)
+        .filter(released)
+    {
         if dep.version.is_none() && dep.origin != Origin::Elsewhere {
             if !matches!(dep.kind, Kind::Peer | Kind::Optional) {
                 unresolved += 1;
@@ -175,14 +199,14 @@ fn check(
         .filter(|(_, record)| {
             !record
                 .as_ref()
-                .is_some_and(|(at, _)| cache::young(*at, now(), TTL))
+                .is_some_and(|(at, _)| cache::young(*at, now(), cache.ttl))
         })
         .map(|(name, record)| (name, record.as_ref().map(|(_, packument)| packument)))
         .collect();
     due.sort_by_key(|(name, _)| !survey.flagged.keys().any(|(flagged, _)| flagged == *name));
     let mut fetched = BTreeMap::new();
     let packument = |name: &NpmName, old: Option<&Packument>| fetch.packument(name, old);
-    fetch_all(&due, &packument, |name, _, result| {
+    fetch_all(&due, cache.workers, &packument, |name, _, result| {
         if let Ok(packument) = &result {
             let _ = cache.store(name, packument, now());
         }
@@ -213,7 +237,8 @@ fn check(
             }
         };
         let assessed = dep.version.as_deref().and_then(|version| {
-            let assessment = assess(version, dep.declared.as_deref(), packument)?;
+            let declared = dep.declared.as_deref();
+            let assessment = assess(version, declared, packument, config.prereleases)?;
             Some((Version::parse(version).ok()?, assessment))
         });
         let Some((installed, assessment)) = assessed else {
@@ -249,7 +274,15 @@ fn check(
         }
     }
 
-    let notes = annotate(&mut findings, fresh, cache, now, fetch, &github);
+    let notes = annotate(
+        &mut findings,
+        fresh,
+        cache,
+        now,
+        fetch,
+        &github,
+        config.crawl,
+    );
     github.save(cache, now());
 
     for (n, noun, rest) in [
@@ -296,6 +329,9 @@ fn check(
         gaps.push(format!("{} {noun} without details", survey.details));
     }
     gaps.extend(survey.kev_gap.map(str::to_owned));
+    if config.invalid > 0 {
+        gaps.push(count(config.invalid, "invalid setting") + " ignored");
+    }
     if proxied {
         gaps.push("proxy configured, network skipped".to_owned());
     }
@@ -314,10 +350,14 @@ fn check(
             || survey.github_left
             || survey.kev_left)
             .then(|| wait.max(notes.wait).max(survey.wait).clamp(COOLDOWN, TTL)),
+        ttl: config.ttl,
+        hidden: 0,
+        links: config.show_sources,
     }
 }
 
 /// What looking for release notes came to.
+#[derive(Default)]
 struct Notes {
     checked: usize,
     failed: usize,
@@ -334,6 +374,7 @@ fn annotate(
     now: &impl Fn() -> u64,
     fetch: &impl Fetch,
     github: &Github,
+    websites: bool,
 ) -> Notes {
     // MID before LOW: when the budget runs out, the urgent ones have been asked
     fresh.sort_by_key(|&at| findings[at].urgency);
@@ -374,7 +415,7 @@ fn annotate(
             fetch.releases(repo, old)
         }
     };
-    let released = gather(cache, "releases", repos, TTL, now, ask);
+    let released = gather(cache, "releases", repos, cache.ttl, now, ask);
 
     for &at in &fresh {
         let finding = &mut findings[at];
@@ -393,7 +434,11 @@ fn annotate(
         finding.notes = notes;
     }
 
-    let crawled = crawl(findings, &fresh, &known.got, cache, now, fetch);
+    let crawled = if websites {
+        crawl(findings, &fresh, &known.got, cache, now, fetch)
+    } else {
+        Notes::default()
+    };
 
     Notes {
         checked: released.fresh + crawled.checked,
@@ -454,7 +499,7 @@ fn crawl(
         .flat_map(|(_, sources)| urls_of(sources))
         .collect();
     let ask = |url: &String, old: Option<&Page>| unlimited(fetch.page(url, old));
-    let read = gather(cache, "pages", urls, TTL, now, ask);
+    let read = gather(cache, "pages", urls, cache.ttl, now, ask);
 
     for (at, sources) in selected {
         let finding = &mut findings[at];
@@ -541,28 +586,33 @@ where
         .iter()
         .map(|(_, key, old)| (key, old.as_ref()))
         .collect();
-    fetch_all(&due, &fetch, |key, old, result| match result {
-        Ok(value) => {
-            let value = Some(value);
-            let _ = cache.put(folder, key.as_ref(), &value, now());
-            if let Some(value) = value {
-                out.fresh += 1;
-                out.got.insert(key.clone(), value);
+    fetch_all(
+        &due,
+        cache.workers,
+        &fetch,
+        |key, old, result| match result {
+            Ok(value) => {
+                let value = Some(value);
+                let _ = cache.put(folder, key.as_ref(), &value, now());
+                if let Some(value) = value {
+                    out.fresh += 1;
+                    out.got.insert(key.clone(), value);
+                }
             }
-        }
-        // not asked, or told to wait: nothing was learned
-        Err(net::Error::Budget) => out.left += 1,
-        Err(net::Error::RateLimited(seconds)) => {
-            out.left += 1;
-            out.wait = out.wait.max(seconds);
-        }
-        Err(_) => {
-            out.failed += 1;
-            if old.is_none() {
-                let _ = cache.put(folder, key.as_ref(), &None::<T>, now());
+            // not asked, or told to wait: nothing was learned
+            Err(net::Error::Budget) => out.left += 1,
+            Err(net::Error::RateLimited(seconds)) => {
+                out.left += 1;
+                out.wait = out.wait.max(seconds);
             }
-        }
-    });
+            Err(_) => {
+                out.failed += 1;
+                if old.is_none() {
+                    let _ = cache.put(folder, key.as_ref(), &None::<T>, now());
+                }
+            }
+        },
+    );
     for (_, key, old) in records {
         if let Some(old) = old {
             out.got.entry(key).or_insert(old);
@@ -571,16 +621,17 @@ where
     out
 }
 
-/// Fetches `due` on up to WORKERS threads; `done` runs on this thread as results arrive.
+/// Fetches `due` on up to `workers` threads; `done` runs on this thread as results arrive.
 fn fetch_all<K: Sync, T: Sync, R: Send>(
     due: &[(&K, Option<&T>)],
+    workers: usize,
     fetch: &(impl Fn(&K, Option<&T>) -> R + Sync),
     mut done: impl FnMut(&K, Option<&T>, R),
 ) {
     let next = AtomicUsize::new(0);
     let (sender, receiver) = mpsc::channel();
     thread::scope(|scope| {
-        for _ in 0..WORKERS.min(due.len()) {
+        for _ in 0..workers.min(due.len()) {
             let (sender, next) = (sender.clone(), &next);
             scope.spawn(move || {
                 loop {

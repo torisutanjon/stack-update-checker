@@ -45,6 +45,8 @@ pub enum Start {
 pub struct Cache {
     root: PathBuf,
     project: String,
+    pub ttl: u64,       // how long fetched records stay fresh
+    pub workers: usize, // fetches at once
 }
 
 pub fn root(env: &[(OsString, OsString)]) -> Option<PathBuf> {
@@ -122,6 +124,8 @@ impl Cache {
         Ok(Self {
             root,
             project: sha256(dir.as_os_str().as_encoded_bytes()),
+            ttl: TTL,
+            workers: 8,
         })
     }
 
@@ -168,7 +172,7 @@ impl Cache {
             return None;
         }
         match record.retry {
-            None => young(record.at, now, TTL).then_some(Start::Fresh),
+            None => young(record.at, now, self.ttl).then_some(Start::Fresh),
             Some(wait) => {
                 young(record.at, now, wait).then(|| Start::Cooldown(wait - (now - record.at)))
             }
@@ -422,7 +426,7 @@ mod tests {
             ]
             .map(|(key, value)| (OsString::from(key), value.into_os_string()))
         };
-        let take = || fingerprint(&dir, &Registries::load(&dir, env()));
+        let take = || fingerprint(&dir, &Registries::load(&dir, env(), false));
         let mut seen = vec![take()];
         assert_eq!(take(), seen[0]);
         assert_eq!(seen[0].len(), 64);
@@ -447,7 +451,7 @@ mod tests {
     fn change_during_scan_is_not_fresh() {
         let (dir, cache) = setup("change");
         let project = dir.join("project");
-        let take = || fingerprint(&project, &Registries::load(&project, []));
+        let take = || fingerprint(&project, &Registries::load(&project, [], false));
         let before = take();
         let lock = scan(&cache, &before, NOW);
         fs::write(project.join("package.json"), "{}").unwrap();

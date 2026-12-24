@@ -1,5 +1,6 @@
 //! The only way to the network. The Agent stays private: per-request config could undo https_only and proxy(None).
 
+use crate::config::Config as Settings;
 use crate::robots::Robots;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -18,6 +19,7 @@ use ureq::{Agent, AsSendBody, Body};
 const MAX_REQUESTS: u32 = 150;
 const MAX_SCAN: Duration = Duration::from_secs(60);
 const WAIT: Duration = Duration::from_secs(5);
+const MAX_WAIT: Duration = Duration::from_secs(30);
 const MAX_API: Duration = Duration::from_secs(30);
 const PER_HOST: u32 = 2;
 const MAX_REDIRECTS: u32 = 3;
@@ -174,7 +176,7 @@ pub struct Client {
     agent: Agent,
     left: AtomicU32,
     deadline: Instant,
-    wait: Duration, // WAIT; tests shorten it
+    wait: Duration, // WAIT unless configured; tests shorten it
     hosts: Mutex<HashMap<String, Host>>,
     freed: Condvar,
     robots: Mutex<HashMap<String, Arc<RobotsCell>>>,
@@ -182,7 +184,11 @@ pub struct Client {
 
 impl Client {
     /// None when a proxy is configured: the caller must skip the network and report coverage.
-    pub fn new(env: impl IntoIterator<Item = (OsString, OsString)>) -> Option<Self> {
+    /// `settings` can only lower the budgets, and set the timeout up to 30s.
+    pub fn new(
+        env: impl IntoIterator<Item = (OsString, OsString)>,
+        settings: &Settings,
+    ) -> Option<Self> {
         let proxied = env.into_iter().any(|(key, value)| {
             let proxies = [
                 "proxy",
@@ -200,7 +206,11 @@ impl Client {
                 #[cfg(test)]
                 allow: Vec::new(),
             };
-            Self::build(guard, true)
+            let mut client = Self::build(guard, true);
+            client.left = AtomicU32::new(settings.requests.min(MAX_REQUESTS));
+            client.deadline = Instant::now() + settings.scan.min(MAX_SCAN);
+            client.wait = settings.timeout.min(MAX_WAIT);
+            client
         })
     }
 
@@ -880,15 +890,41 @@ mod tests {
             "npm_config_https_proxy",
         ] {
             for key in [key.to_owned(), key.to_ascii_uppercase()] {
-                assert!(Client::new(env(&key, "http://p:1")).is_none(), "{key}");
-                assert!(Client::new(env(&key, "")).is_some(), "{key}");
+                assert!(
+                    Client::new(env(&key, "http://p:1"), &Default::default()).is_none(),
+                    "{key}"
+                );
+                assert!(
+                    Client::new(env(&key, ""), &Default::default()).is_some(),
+                    "{key}"
+                );
             }
         }
     }
 
     #[test]
+    fn config_sets_the_budget_under_the_ceilings() {
+        let seconds = Duration::from_secs;
+        let mut settings = crate::config::Config {
+            requests: 3,
+            timeout: seconds(2),
+            scan: seconds(10),
+            ..Default::default()
+        };
+        let client = Client::new([], &settings).unwrap();
+        assert_eq!(client.left.load(Ordering::SeqCst), 3);
+        assert_eq!(client.wait, seconds(2));
+        assert!(client.deadline <= Instant::now() + seconds(10));
+        (settings.requests, settings.timeout, settings.scan) = (999, seconds(999), seconds(999));
+        let client = Client::new([], &settings).unwrap();
+        assert_eq!(client.left.load(Ordering::SeqCst), 150);
+        assert_eq!(client.wait, seconds(30));
+        assert!(client.deadline <= Instant::now() + seconds(60));
+    }
+
+    #[test]
     fn production_client_is_locked_down() {
-        let client = Client::new([]).unwrap();
+        let client = Client::new([], &Default::default()).unwrap();
         let config = client.agent.config();
         assert!(config.https_only());
         assert!(config.proxy().is_none());

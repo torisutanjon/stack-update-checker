@@ -26,7 +26,7 @@ fn update(version: &str, change: Change) -> Option<Update> {
 }
 
 fn run(installed: &str, declared: &str, packument: &Packument) -> Assessment {
-    assess(installed, Some(declared), packument).unwrap()
+    assess(installed, Some(declared), packument, false).unwrap()
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn latest_and_compatible_differ() {
     let a = run("1.0.0", "^1", &p);
     assert_eq!(a.latest, update("2.0.0", Change::Major));
     assert_eq!(a.compatible, update("1.1.0", Change::Minor));
-    assert_eq!(assess("1.0.0", None, &p).unwrap().compatible, None);
+    assert_eq!(assess("1.0.0", None, &p, false).unwrap().compatible, None);
     assert_eq!(run("1.0.0", "latest", &p).compatible, None);
 }
 
@@ -156,5 +156,5 @@ fn compatible_skips_a_deprecated_latest_tag() {
 #[test]
 fn invalid_installed_is_none() {
     let p = packument(None, &["1.0.0"], &[]);
-    assert_eq!(assess("not-a-version", Some("*"), &p), None);
+    assert_eq!(assess("not-a-version", Some("*"), &p, false), None);
 }

@@ -1,5 +1,6 @@
 use semver::Version;
 use stack_check_scan::cache::{COOLDOWN, TTL};
+use stack_check_scan::config::Config;
 use stack_check_scan::github;
 use stack_check_scan::kev::Kev;
 use stack_check_scan::net;
@@ -8,13 +9,14 @@ use stack_check_scan::pages::{Item, Page};
 use stack_check_scan::privacy::{NpmName, PublicName};
 use stack_check_scan::registry::{FetchError, Packument};
 use stack_check_scan::releases::{Release, Releases};
+use stack_check_scan::report::Urgency;
 use stack_check_scan::scan::{Fetch, run};
 use stack_check_scan::sources::{Site, Sources};
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 
 const START: u64 = 1_000_000;
@@ -23,6 +25,7 @@ struct Fixture {
     project: PathBuf,
     env: Vec<(OsString, OsString)>,
     clock: Cell<u64>,
+    config: Config,
 }
 
 fn tarball(name: &str) -> String {
@@ -52,6 +55,7 @@ fn fixture(test_name: &str, names: &[&str]) -> Fixture {
         project,
         env: env.into(),
         clock: Cell::new(START),
+        config: Config::default(),
     };
     let entries: Vec<_> = names
         .iter()
@@ -281,6 +285,7 @@ fn launch_fake(
     let output = run(
         &fixture.project,
         &fixture.env,
+        &fixture.config,
         false,
         || fixture.clock.get(),
         fake,
@@ -1770,4 +1775,182 @@ fn pnpm_project_sends_nothing() {
         (asked.public, asked.sent, asked.github),
         (vec![], vec![], vec![])
     );
+}
+
+fn without_releases(fixture: &Fixture) -> (String, Calls) {
+    launch_all(fixture, &|_, _| newer(), &|name| found(name), &|_| {
+        released("v2.0.0", None)
+    })
+}
+
+#[test]
+fn cache_hours_sets_freshness_and_next_check() {
+    let mut fixture = fixture("config-ttl", &["a"]);
+    fixture.config.ttl = 60 * 60;
+    let (output, _) = launch(&fixture);
+    has(&output, "Next check: 1h");
+    advance(&fixture, 60 * 60 - 1);
+    assert_eq!(launch(&fixture), (String::new(), vec![]));
+    advance(&fixture, 1);
+    assert_eq!(launch(&fixture).1, ["a"]);
+}
+
+#[test]
+fn disabled_is_silent_and_asks_nothing() {
+    let mut fixture = fixture("config-off", &["a"]);
+    fixture.config.enabled = false;
+    assert_eq!(launch(&fixture), (String::new(), vec![]));
+}
+
+#[test]
+fn minimum_urgency_hides_lower_findings() {
+    let mut fixture = fixture("config-minimum", &["a"]);
+    fixture.config.minimum = Urgency::High;
+    let (output, _) = launch(&fixture);
+    has(&output, "No known actionable findings");
+    has(&output, "\n1 hidden by settings\n");
+    assert!(!output.contains("a 1.0.0"), "{output}");
+}
+
+#[test]
+fn ignored_package_is_hidden_and_counted() {
+    let mut fixture = fixture("config-ignore", &["a", "b"]);
+    fixture.config.ignore = ["a".to_owned()].into();
+    let (output, _) = launch(&fixture);
+    has(&output, "1 actionable finding\n");
+    has(&output, "b 1.0.0 -> 2.0.0");
+    has(&output, "\n1 hidden by settings\n");
+    assert!(!output.contains("a 1.0.0"), "{output}");
+}
+
+#[test]
+fn ignore_never_hides_an_advisory() {
+    let mut fixture = fixture("config-ignore-advisory", &["a"]);
+    fixture.config.ignore = ["a".to_owned()].into();
+    fixture.config.minimum = Urgency::High;
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, "a 1.0.0 -> 2.0.0");
+    has(&output, ADVISORY);
+    assert!(!output.contains("hidden by settings"), "{output}");
+}
+
+#[test]
+fn direct_off_skips_release_lookups_but_not_advisories() {
+    let mut fixture = fixture("config-direct", &["a"]);
+    fixture.config.direct = false;
+    let (output, calls) = without_releases(&fixture);
+    assert_eq!(calls, Calls::default());
+    has(&output, "1 package version checked for known advisories");
+}
+
+#[test]
+fn dev_off_skips_release_lookups_of_dev_dependencies() {
+    let mut fixture = fixture("config-dev", &["a", "b"]);
+    fixture.config.dev = false;
+    let manifest = r#"{"dependencies":{"a":"^1.0.0"},"devDependencies":{"b":"^1.0.0"}}"#;
+    fs::write(fixture.project.join("package.json"), manifest).unwrap();
+    let (output, calls) = without_releases(&fixture);
+    assert_eq!(calls.packuments, ["a"]);
+    has(&output, "2 package versions checked for known advisories");
+}
+
+#[test]
+fn transitive_off_asks_about_direct_only() {
+    let mut fixture = fixture("config-transitive", &[]);
+    fixture.config.transitive = false;
+    write(&fixture, &[("a", Some(tarball("a")))], &["deep"]);
+    let (_, asked) = scan_newer(&fixture, &CLEAN);
+    assert_eq!(asked.sent, ["a@1.0.0"]);
+}
+
+#[test]
+fn prereleases_are_offered_only_when_asked() {
+    let pre = |_: &str, _: Option<&Packument>| {
+        let version = |text| Version::parse(text).unwrap();
+        Ok(Packument {
+            latest: Some(version("1.0.0")),
+            versions: [(version("1.0.0"), false), (version("2.0.0-rc.1"), false)].into(),
+            etag: None,
+        })
+    };
+    let mut fixture = fixture("config-pre", &["a"]);
+    let (output, _) = launch_with(&fixture, pre);
+    has(&output, "No known actionable findings");
+    fixture.config.prereleases = true;
+    advance(&fixture, TTL);
+    has(&launch_with(&fixture, pre).0, "a 1.0.0 -> 2.0.0-rc.1");
+}
+
+#[test]
+fn crawl_off_reads_no_website() {
+    let mut fixture = fixture("config-crawl", &["a"]);
+    fixture.config.crawl = false;
+    let (_, calls) = launch_site(&fixture, "2.0.0", &|_| feed_site(), &|_| page(&[]));
+    assert_eq!((calls.sites, calls.pages), (vec![], vec![]));
+}
+
+const PNPM_LOCK: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n";
+
+#[test]
+fn npm_registry_unlocks_pnpm() {
+    let mut fixture = fixture("config-registry", &["a"]);
+    replace_lock(&fixture, "pnpm-lock.yaml", PNPM_LOCK);
+    fixture.config.npm_registry = true;
+    // a pnpm project has no npm config to read
+    fixture.env.retain(|(key, _)| key != "npm_execpath");
+    let (output, fetched) = launch(&fixture);
+    assert_eq!(fetched, ["a"]);
+    has(&output, "a 1.0.0 -> 2.0.0");
+}
+
+#[test]
+fn npm_registry_is_refused_when_a_config_names_another_registry() {
+    let mut fixture = fixture("config-registry-other", &["a"]);
+    replace_lock(&fixture, "pnpm-lock.yaml", PNPM_LOCK);
+    fixture.config.npm_registry = true;
+    let rc = "registry=https://npm.corp.example/\n";
+    fs::write(fixture.project.join("pnpm-workspace.yaml"), rc).unwrap();
+    let (_, fetched) = launch(&fixture);
+    assert!(fetched.is_empty());
+}
+
+#[test]
+fn workers_bound_the_parallel_fetches() {
+    let mut fixture = fixture("config-workers", &["a", "b", "c", "d"]);
+    fixture.config.workers = 1;
+    let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (_, fetched) = launch_with(&fixture, |_, _| {
+        most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        running.fetch_sub(1, Ordering::SeqCst);
+        newer()
+    });
+    assert_eq!(fetched.len(), 4);
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn show_sources_off_hides_release_links_only() {
+    let mut fixture = fixture("config-sources", &["a"]);
+    fixture.config.show_sources = false;
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, ADVISORY);
+    assert!(!output.contains("npmjs.com"), "{output}");
+}
+
+#[test]
+fn invalid_settings_are_one_gap_line() {
+    let mut fixture = fixture("config-invalid", &["a"]);
+    fixture.config.invalid = 2;
+    has(&launch(&fixture).0, "; 2 invalid settings ignored.");
 }

@@ -322,7 +322,7 @@ mod tests {
     #[test]
     #[ignore = "needs the network"]
     fn live_react() {
-        let client = net::Client::new([]).unwrap();
+        let client = net::Client::new([], &Default::default()).unwrap();
         let packument = packument(&client, &NpmName::for_test("react"), None).unwrap();
         assert!(packument.latest.is_some());
     }

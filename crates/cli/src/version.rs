@@ -28,13 +28,16 @@ pub fn assess(
     installed: &str,
     declared: Option<&str>,
     packument: &Packument,
+    prereleases: bool,
 ) -> Option<Assessment> {
     let installed = Version::parse(installed).ok()?;
     let stable = || {
         packument
             .versions
             .iter()
-            .filter(|(version, deprecated)| version.pre.is_empty() && !**deprecated)
+            .filter(|(version, deprecated)| {
+                (prereleases || version.pre.is_empty()) && !**deprecated
+            })
             .map(|(version, _)| version)
     };
     let latest = packument
@@ -42,6 +45,12 @@ pub fn assess(
         .as_ref()
         .filter(|version| version.pre.is_empty())
         .or_else(|| stable().next_back());
+    // the `latest` tag is a stable release: a newer prerelease beats it
+    let latest = if prereleases {
+        latest.max(stable().next_back())
+    } else {
+        latest
+    };
     let compatible = declared.and_then(parse_range).and_then(|reqs| {
         let satisfies = |version: &&Version| reqs.iter().any(|req| req.matches(version));
         latest

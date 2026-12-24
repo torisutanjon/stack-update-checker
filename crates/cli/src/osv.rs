@@ -833,7 +833,7 @@ mod tests {
     #[test]
     #[ignore = "needs the network"]
     fn live_lodash() {
-        let client = net::Client::new([]).unwrap();
+        let client = net::Client::new([], &Default::default()).unwrap();
         let packages = [(PublicName::for_test("lodash"), version("4.17.20"))];
         let found = affecting(&client, &packages).unwrap();
         assert!(found[0].whole && !found[0].hits.is_empty());

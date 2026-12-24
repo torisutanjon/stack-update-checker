@@ -61,14 +61,21 @@ pub struct Registries {
     npm: Option<HashMap<String, bool>>,
     /// Some package manager's config names a registry other than npmjs.
     other: bool,
+    /// The user's promise that packages with no host in the lockfile come from npmjs.
+    npm_registry: bool,
 }
 
 impl Registries {
-    pub fn load(dir: &Path, env: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+    pub fn load(
+        dir: &Path,
+        env: impl IntoIterator<Item = (OsString, OsString)>,
+        npm_registry: bool,
+    ) -> Self {
         let env: Vec<_> = env.into_iter().collect();
         Self {
             other: names_other_registry(dir, &env),
             npm: layers(dir, env),
+            npm_registry,
         }
     }
 
@@ -76,7 +83,7 @@ impl Registries {
     pub(crate) fn key(&self) -> String {
         let npm = self.npm.as_ref();
         let npm = npm.map(|map| map.iter().collect::<BTreeMap<_, _>>());
-        format!("{npm:?} {}", self.other)
+        format!("{npm:?} {} {}", self.other, self.npm_registry)
     }
 
     pub fn classify(&self, dep: &Dependency) -> Privacy {
@@ -92,6 +99,7 @@ impl Registries {
         match dep.origin {
             Origin::Elsewhere => Privacy::Private,
             _ if configured == Some(false) => Privacy::Private,
+            Origin::Configured if self.npm_registry && !self.other => public(),
             Origin::Configured | Origin::Unproven => Privacy::Unknown,
             Origin::Fetched if self.other => Privacy::Unknown,
             Origin::Fetched => public(),

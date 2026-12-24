@@ -6,6 +6,7 @@ use crate::privacy::NpmName;
 use crate::security::{self, Advice, Fix, Security};
 use crate::version::{Assessment, Change, Update};
 use semver::Version;
+use std::collections::BTreeSet;
 
 const SHOWN: usize = 20; // findings below HIGH without advisories
 const ADVISORIES: usize = 5; // per finding
@@ -82,7 +83,8 @@ impl Finding {
         self.security = Some(security);
     }
 
-    fn line(&self, color: bool) -> String {
+    /// `links`: release links. Advisory links are always shown.
+    fn line(&self, color: bool, links: bool) -> String {
         let (word, code) = match self.urgency {
             Urgency::High => ("HIGH", 31),
             Urgency::Mid => ("MID", 33),
@@ -117,6 +119,7 @@ impl Finding {
             line += &format!(" | end of life notice: {url}");
         }
         match &self.notes {
+            _ if !links => {}
             Some((url, _)) => line += &format!(" | {url}"),
             None => line += &format!(" | https://www.npmjs.com/package/{name}"),
         }
@@ -254,15 +257,34 @@ pub struct Report {
     pub sources: usize,     // repositories with current releases
     pub gaps: Vec<String>,  // fixed text and counts only, never file content
     pub retry: Option<u64>, // None: complete. Some: seconds until the next try
+    pub ttl: u64,           // seconds until the next check of a complete scan
+    pub hidden: usize,      // findings left out by the settings
+    pub links: bool,        // show release links
 }
 
 impl Report {
-    pub fn render(mut self, color: bool) -> String {
+    /// Drops routine findings below `minimum` or ignored. HIGH and advisories always stay.
+    pub fn hide(&mut self, minimum: Urgency, ignore: &BTreeSet<String>) {
+        self.tidy();
+        let total = self.findings.len();
+        self.findings.retain(|f| {
+            f.security.is_some()
+                || f.urgency == Urgency::High
+                || (f.urgency <= minimum && !ignore.contains(f.name.as_str()))
+        });
+        self.hidden += total - self.findings.len();
+    }
+
+    fn tidy(&mut self) {
         self.findings.sort_by(|a, b| {
             let key = |f: &Finding| (f.urgency, f.security.is_none());
             (key(a), a.name.as_str(), &a.installed).cmp(&(key(b), b.name.as_str(), &b.installed))
         });
         self.findings.dedup();
+    }
+
+    pub fn render(mut self, color: bool) -> String {
+        self.tidy();
         let total = self.findings.len();
         let header = if total > 0 {
             count(total, "actionable finding")
@@ -281,10 +303,13 @@ impl Report {
                     continue;
                 }
             }
-            lines.push(finding.line(color));
+            lines.push(finding.line(color, self.links));
         }
         if hidden > 0 {
             lines.push(format!("      {hidden} more not shown"));
+        }
+        if self.hidden > 0 {
+            lines.push(format!("{} hidden by settings", self.hidden));
         }
         if !self.gaps.is_empty() {
             lines.push(format!("Partial coverage: {}.", self.gaps.join("; ")));
@@ -302,7 +327,7 @@ impl Report {
             lines.push("Advisory data: OSV and GitHub Advisory Database (CC-BY 4.0)".to_owned());
         }
         let next = match self.retry {
-            None => "6h".to_owned(),
+            None => format!("{}h", self.ttl / 3600),
             Some(seconds) => format!("{}m", seconds.div_ceil(60)),
         };
         lines.push(format!("Next check: {next} | No dependencies modified"));
@@ -377,6 +402,9 @@ mod tests {
             sources: 0,
             gaps: Vec::new(),
             retry: None,
+            ttl: 6 * 60 * 60,
+            hidden: 0,
+            links: true,
         }
     }
 

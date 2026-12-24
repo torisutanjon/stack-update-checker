@@ -1,6 +1,6 @@
 //! What OSV hits mean for one installed version, and which versions could fix it.
 
-use crate::cache::{self, Cache, TTL};
+use crate::cache::{self, Cache};
 use crate::github;
 use crate::kev::Kev;
 use crate::net;
@@ -214,11 +214,15 @@ pub(crate) fn survey(
     now: &impl Fn() -> u64,
     fetch: &impl Fetch,
     github: &Github,
+    transitive: bool,
 ) -> Survey {
     let mut out = Survey::default();
 
     let mut installed: BTreeMap<(NpmName, Version), Installed> = BTreeMap::new();
     for dep in &inventory.dependencies {
+        if !transitive && !dep.direct {
+            continue;
+        }
         if dep.version.is_none()
             && dep.origin != Origin::Elsewhere
             && matches!(dep.kind, Kind::Peer | Kind::Optional)
@@ -348,7 +352,7 @@ pub(crate) fn survey(
         // a chunk answered lately costs no budget: the next scan gets to the rest
         let kept = cache
             .get::<(Vec<Advisory>, bool)>("chunks", &key)
-            .filter(|&(at, _)| cache::young(at, now(), TTL));
+            .filter(|&(at, _)| cache::young(at, now(), cache.ttl));
         let answer = match kept {
             Some((_, (records, whole))) => Ok((records, whole, None)),
             None => {
@@ -451,7 +455,7 @@ pub(crate) fn survey(
     }
     if cve {
         let ask = |_: &String, old: Option<&Kev>| fetch.kev(old);
-        let mut kev = gather(cache, "kev", vec!["cisa".to_owned()], TTL, now, ask);
+        let mut kev = gather(cache, "kev", vec!["cisa".to_owned()], cache.ttl, now, ask);
         out.wait = out.wait.max(kev.wait);
         out.kev_left = kev.left > 0;
         out.kev = kev.got.remove("cisa");

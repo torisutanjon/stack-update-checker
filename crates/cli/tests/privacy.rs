@@ -66,7 +66,7 @@ fn load(test_name: &str, files: &[(&str, &str)], extra: Env) -> Registries {
     let dir = project(test_name, files);
     let mut env = base(&dir);
     env.extend(extra);
-    Registries::load(&dir, env)
+    Registries::load(&dir, env, false)
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn unclear_config_is_unknown() {
     for skipped in 0..base(&dir).len() {
         let mut env = base(&dir);
         env.remove(skipped);
-        let registries = Registries::load(&dir, env);
+        let registries = Registries::load(&dir, env, false);
         assert_eq!(classify(&registries, "a"), Privacy::Unknown, "{skipped}");
     }
 
@@ -161,7 +161,7 @@ fn unclear_config_is_unknown() {
     for (index, variable) in replaced {
         let mut env = base(&dir);
         env[index] = variable;
-        let registries = Registries::load(&dir, env);
+        let registries = Registries::load(&dir, env, false);
         assert_eq!(classify(&registries, "a"), Privacy::Unknown, "{index}");
     }
 
@@ -251,7 +251,7 @@ fn home_var(dir: &Path) -> (OsString, OsString) {
 #[test]
 fn fetched_needs_no_npm_config() {
     let dir = project("fetched_bare", &[]);
-    let registries = Registries::load(&dir, []);
+    let registries = Registries::load(&dir, [], false);
     assert!(is_npm(fetched(&registries)));
     assert_eq!(classify(&registries, "a"), Privacy::Unknown);
 }
@@ -273,7 +273,7 @@ fn fetched_is_unknown_when_a_config_names_another_registry() {
     for file in files {
         let test_name = format!("other_{}", file.replace('/', "_"));
         let dir = project(&test_name, &[(file, line)]);
-        let registries = Registries::load(&dir, [home_var(&dir)]);
+        let registries = Registries::load(&dir, [home_var(&dir)], false);
         assert_eq!(fetched(&registries), Privacy::Unknown, "{file}");
     }
     let lines = [
@@ -284,20 +284,29 @@ fn fetched_is_unknown_when_a_config_names_another_registry() {
     ];
     for (index, contents) in lines.into_iter().enumerate() {
         let dir = project(&format!("other_line_{index}"), &[(".npmrc", contents)]);
-        let registries = Registries::load(&dir, []);
+        let registries = Registries::load(&dir, [], false);
         assert_eq!(fetched(&registries), Privacy::Unknown, "{contents}");
     }
     let dir = project("other_env", &[]);
     for key in ["npm_config_registry", "YARN_NPM_REGISTRY_SERVER"] {
-        let registries = Registries::load(&dir, [var(key, "https://npm.corp.example/")]);
-        assert_ne!(fetched(&registries), fetched(&Registries::load(&dir, [])));
+        let registries = Registries::load(&dir, [var(key, "https://npm.corp.example/")], false);
+        assert_ne!(
+            fetched(&registries),
+            fetched(&Registries::load(&dir, [], false))
+        );
         assert!(!is_npm(fetched(&registries)), "{key}");
     }
     let dir = project("other_unreadable", &[(".npmrc/file", "")]);
-    assert_eq!(fetched(&Registries::load(&dir, [])), Privacy::Unknown);
+    assert_eq!(
+        fetched(&Registries::load(&dir, [], false)),
+        Privacy::Unknown
+    );
     let dir = project("other_not_utf8", &[]);
     fs::write(dir.join(".yarnrc"), [0xff, 0xfe]).unwrap();
-    assert_eq!(fetched(&Registries::load(&dir, [])), Privacy::Unknown);
+    assert_eq!(
+        fetched(&Registries::load(&dir, [], false)),
+        Privacy::Unknown
+    );
 }
 
 #[test]
@@ -308,7 +317,7 @@ fn npmjs_auth_line_is_not_another_registry() {
         npmRegistryServer: \"https://registry.yarnpkg.com\"\n";
     let dir = project("npmjs_auth", &[(".npmrc", contents)]);
     let env = [var("npm_config_registry", "https://registry.npmjs.org/")];
-    assert!(is_npm(fetched(&Registries::load(&dir, env))));
+    assert!(is_npm(fetched(&Registries::load(&dir, env, false))));
 }
 
 #[test]
@@ -324,7 +333,7 @@ fn fetched_reads_config_above_and_outside_the_project() {
     for file in [".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml"] {
         let test_name = format!("above_{file}");
         let dir = project(&test_name, &[(file, line), ("a/b/package.json", "{}")]);
-        let registries = Registries::load(&dir.join("a/b"), []);
+        let registries = Registries::load(&dir.join("a/b"), [], false);
         assert_eq!(fetched(&registries), Privacy::Unknown, "{file}");
     }
     for (key, value, file) in [
@@ -333,7 +342,7 @@ fn fetched_reads_config_above_and_outside_the_project() {
         ("XDG_CONFIG_HOME", "xdg", "xdg/.bunfig.toml"),
     ] {
         let dir = project(&format!("outside_{key}"), &[(file, line), ("p/x", "")]);
-        let registries = Registries::load(&dir.join("p"), [var(key, dir.join(value))]);
+        let registries = Registries::load(&dir.join("p"), [var(key, dir.join(value))], false);
         assert_eq!(fetched(&registries), Privacy::Unknown, "{key}");
     }
 }
@@ -348,7 +357,7 @@ fn every_host_on_a_line_must_be_public() {
     .enumerate()
     {
         let dir = project(&format!("two_hosts_{index}"), &[(".npmrc", line)]);
-        let registries = Registries::load(&dir, []);
+        let registries = Registries::load(&dir, [], false);
         assert_eq!(fetched(&registries), Privacy::Unknown, "{line}");
     }
 }
@@ -357,10 +366,10 @@ fn every_host_on_a_line_must_be_public() {
 fn only_package_manager_variables_count() {
     let dir = project("env_prefix", &[]);
     let corp = "https://docker.corp.example/";
-    let registries = Registries::load(&dir, [var("DOCKER_REGISTRY", corp)]);
+    let registries = Registries::load(&dir, [var("DOCKER_REGISTRY", corp)], false);
     assert!(is_npm(fetched(&registries)));
     for key in ["PNPM_CONFIG_REGISTRY", "BUN_CONFIG_REGISTRY"] {
-        let registries = Registries::load(&dir, [var(key, corp)]);
+        let registries = Registries::load(&dir, [var(key, corp)], false);
         assert_eq!(fetched(&registries), Privacy::Unknown, "{key}");
     }
 }
