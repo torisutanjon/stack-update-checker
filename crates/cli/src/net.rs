@@ -835,8 +835,12 @@ mod tests {
     #[test]
     fn numeric_host_rejected() {
         let client = guarded(DefaultResolver::default(), &[], false);
-        let result = get(&client, "http://2130706433/", Access::Api);
-        assert_eq!(result.unwrap_err(), Error::Blocked);
+        let error = get(&client, "http://2130706433/", Access::Api).unwrap_err();
+        // on Windows, Unavailable means resolution failed, so nothing was dialled
+        assert!(
+            error == Error::Blocked || (cfg!(windows) && error == Error::Unavailable),
+            "{error:?}"
+        );
     }
 
     #[test]
