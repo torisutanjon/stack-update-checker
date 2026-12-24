@@ -238,3 +238,52 @@ fn transitive_dependencies_are_never_fetched() {
     write(&fixture, &[("a", Some(tarball("a")))], &["deep"]);
     assert_eq!(launch(&fixture).1, ["a"]);
 }
+
+#[test]
+fn not_public_on_refresh_keeps_the_old_finding() {
+    let fixture = fixture("blocked", &["a"]);
+    launch(&fixture);
+    advance(&fixture, TTL);
+    let (output, fetched) = launch_with(&fixture, |_| Err(FetchError::NotPublic));
+    assert_eq!(fetched, ["a"]);
+    assert!(output.contains("a 1.0.0 -> 2.0.0"), "{output}");
+    assert!(
+        output.contains("1 package could not be fetched"),
+        "{output}"
+    );
+    assert!(
+        output.contains("1 package from an earlier check"),
+        "{output}"
+    );
+    assert!(!output.contains("not found"), "{output}");
+}
+
+#[test]
+fn unwritable_state_fetches_nothing() {
+    let fixture = fixture("unwritable", &["a"]);
+    let (_, root) = fixture
+        .env
+        .iter()
+        .find(|(key, _)| {
+            key == if cfg!(windows) {
+                "LOCALAPPDATA"
+            } else if cfg!(target_os = "macos") {
+                "HOME"
+            } else {
+                "XDG_CACHE_HOME"
+            }
+        })
+        .unwrap();
+    let mut root = PathBuf::from(root);
+    if cfg!(target_os = "macos") {
+        root.push("Library/Caches");
+    }
+    root.push("stack-update-checker");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("projects"), "").unwrap();
+    for _ in 0..2 {
+        let (output, fetched) = launch(&fixture);
+        assert!(output.contains("No usable cache directory"), "{output}");
+        assert!(fetched.is_empty());
+    }
+}

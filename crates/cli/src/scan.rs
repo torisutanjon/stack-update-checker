@@ -10,7 +10,8 @@ use semver::Version;
 use std::ffi::OsString;
 use std::path::Path;
 
-const MAX_SECS: u64 = 60; // ponytail: serial requests with one deadline; SUC-010 adds budgets and concurrency
+// no request starts after this, so a last 5s one ends within the 60s mandatory limit
+const MAX_SECS: u64 = 55; // ponytail: serial requests with one deadline; SUC-010 adds budgets and concurrency
 
 const NO_CACHE: &str = "[stack-check] No usable cache directory; scan skipped.\n";
 
@@ -89,7 +90,8 @@ fn check(
                         let _ = cache.store(&name, &packument, now());
                         (packument, false)
                     }
-                    Some(Err(FetchError::NotPublic)) => {
+                    // with a record it is a failed refresh: a firewall 403 must not drop findings
+                    Some(Err(FetchError::NotPublic)) if record.is_none() => {
                         not_public += 1;
                         continue;
                     }
