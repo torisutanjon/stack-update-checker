@@ -1,4 +1,4 @@
-use stack_check_scan::npm::{Dependency, Gap, Inventory, Kind, Origin, ReadError, discover};
+use stack_check_scan::npm::{Dependency, Gap, Inventory, Kind, Origin, ReadError, discover, root};
 use std::fs;
 use std::path::PathBuf;
 
@@ -211,7 +211,7 @@ fn links_and_workspaces_are_elsewhere() {
         "packages/w":{"name":"w","version":"1.0.0"},
         "node_modules/w":{"resolved":"packages/w","link":true}}}"#;
     let inv = run("links", &[(PKG, manifest), (LOCK, lock)]);
-    assert_eq!(inv.gaps, [Gap::Workspaces, Gap::InstalledUnknown]);
+    assert_eq!(inv.gaps, [Gap::InstalledUnknown]);
     assert_eq!(inv.dependencies.len(), 2);
     for (name, version) in [("out", "3.0.0"), ("w", "1.0.0")] {
         let d = named(&inv, name);
@@ -550,4 +550,197 @@ fn no_node_modules_is_unknown() {
         installed_gaps("installed_corrupt", EMPTY_LOCK, "{"),
         [Gap::InstalledUnknown]
     );
+}
+
+fn yarn_v1(entries: &[(&str, &str)]) -> String {
+    entries.iter().fold(
+        "# yarn lockfile v1\n".to_owned(),
+        |lock, (name, version)| {
+            format!(
+                "{lock}\n{name}@^1:\n  version \"{version}\"\n  resolved \"{}\"\n",
+                tarball(name, version)
+            )
+        },
+    )
+}
+
+#[test]
+fn package_manager_field_picks_the_lockfile() {
+    let npm_lock = r#"{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0"}}}"#;
+    let yarn_lock = yarn_v1(&[("a", "1.5.0")]);
+    for (manager, version, other) in [
+        (r#","packageManager":"yarn@1.22.22""#, "1.5.0", LOCK),
+        (r#","packageManager":"npm@10.0.0""#, "1.0.0", "yarn.lock"),
+        (r#","packageManager":"pnpm@9.0.0""#, "1.0.0", "yarn.lock"),
+        ("", "1.0.0", "yarn.lock"),
+    ] {
+        let manifest = format!(r#"{{"dependencies":{{"a":"^1"}}{manager}}}"#);
+        let inv = run(
+            "package_manager",
+            &[
+                (PKG, &manifest),
+                (LOCK, npm_lock),
+                ("yarn.lock", &yarn_lock),
+            ],
+        );
+        assert_eq!(
+            inv.gaps,
+            [Gap::OtherLockfile(other), Gap::InstalledUnknown],
+            "{manager}"
+        );
+        assert_eq!(
+            named(&inv, "a").version.as_deref(),
+            Some(version),
+            "{manager}"
+        );
+        assert!(named(&inv, "a").direct);
+    }
+}
+
+#[test]
+fn member_folder_uses_the_workspace_root() {
+    for (name, marker, contents) in [
+        ("root_workspaces", PKG, r#"{"workspaces":["packages/*"]}"#),
+        (
+            "root_pnpm",
+            "pnpm-workspace.yaml",
+            "packages:\n  - packages/*\n",
+        ),
+    ] {
+        let dir = project(
+            name,
+            &[
+                (".git/HEAD", ""),
+                (marker, contents),
+                ("yarn.lock", "# yarn lockfile v1\n"),
+                ("packages/w/package.json", "{}"),
+            ],
+        );
+        assert_eq!(root(&dir.join("packages/w")), dir);
+        assert_eq!(root(&dir), dir);
+    }
+}
+
+#[test]
+fn nested_project_without_workspaces_stays_put() {
+    let dir = project(
+        "nested",
+        &[
+            (".git/HEAD", ""),
+            (PKG, "{}"),
+            (LOCK, EMPTY_LOCK),
+            ("sub/package.json", "{}"),
+            // past the repository boundary
+            ("repo/.git/HEAD", ""),
+            ("repo/w/package.json", "{}"),
+        ],
+    );
+    assert_eq!(root(&dir.join("sub")), dir.join("sub"));
+    fs::write(dir.join(PKG), r#"{"workspaces":["*"]}"#).unwrap();
+    assert_eq!(root(&dir.join("repo/w")), dir.join("repo/w"));
+}
+
+#[test]
+fn npm_member_dependencies_are_direct() {
+    let manifest = r#"{"workspaces":["packages/*"],"dependencies":{"a":"^1"}}"#;
+    let lock = r#"{"lockfileVersion":3,"packages":{
+        "":{"workspaces":["packages/*"],"dependencies":{"a":"^1"}},
+        "node_modules/a":{"version":"1.0.0"},
+        "node_modules/h":{"version":"3.0.0"},
+        "node_modules/w":{"resolved":"packages/w","link":true},
+        "packages/w":{"name":"w","version":"1.0.0",
+            "dependencies":{"a":"^2","gone":"^1"},"devDependencies":{"h":"^3"}},
+        "packages/w/node_modules/a":{"version":"2.0.0"}}}"#;
+    let inv = run("members", &[(PKG, manifest), (LOCK, lock)]);
+    assert_eq!(
+        inv.gaps,
+        [Gap::InstalledUnknown, Gap::Drift(vec!["gone".to_owned()])]
+    );
+    let own = at(&inv, "packages/w/node_modules/a");
+    assert!(own.direct);
+    assert_eq!(own.declared.as_deref(), Some("^2"));
+    assert_eq!(at(&inv, "node_modules/a").declared.as_deref(), Some("^1"));
+    let hoisted = at(&inv, "node_modules/h");
+    assert!(hoisted.direct);
+    assert_eq!(hoisted.kind, Kind::Dev);
+    assert!(named(&inv, "gone").direct);
+}
+
+#[test]
+fn lockfile_drift_and_second_ranges_without_npm() {
+    let manifest = r#"{"dependencies":{"a":"^1","added":"^1"}}"#;
+    let lock = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: ^1\n        version: 1.0.0\n\n  packages/w:\n    dependencies:\n      a:\n        specifier: '>=1'\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n";
+    let inv = run("pnpm_drift", &[(PKG, manifest), ("pnpm-lock.yaml", lock)]);
+    assert_eq!(
+        inv.gaps,
+        [Gap::InstalledUnknown, Gap::Drift(vec!["added".to_owned()])]
+    );
+    let ranges: Vec<_> = inv
+        .dependencies
+        .iter()
+        .filter(|d| d.name == "a" && d.direct)
+        .map(|d| (d.declared.as_deref().unwrap(), d.version.as_deref()))
+        .collect();
+    assert_eq!(ranges, [("^1", Some("1.0.0")), (">=1", Some("1.0.0"))]);
+}
+
+#[test]
+fn workspaces_are_a_gap_for_old_lockfiles_only() {
+    let manifest = r#"{"workspaces":["packages/*"]}"#;
+    let cases = [
+        (LOCK, r#"{"lockfileVersion":1}"#.to_owned()),
+        ("yarn.lock", yarn_v1(&[])),
+    ];
+    for (file, lock) in cases {
+        let inv = run("old_workspaces", &[(PKG, manifest), (file, &lock)]);
+        assert_eq!(inv.gaps, [Gap::Workspaces, Gap::InstalledUnknown], "{file}");
+    }
+}
+
+#[test]
+fn only_a_workspace_member_uses_the_root() {
+    let npm = r#"{"lockfileVersion":3,"packages":{"":{},"packages/w":{}}}"#;
+    let bun = r#"{"lockfileVersion":1,"workspaces":{"":{},"packages/w":{},},}"#;
+    let pnpm = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n\n  packages/w:\n    dependencies:\n";
+    let berry = "__metadata:\n  version: 8\n\n\"w@workspace:packages/w\":\n  resolution: \"w@workspace:packages/w\"\n";
+    let yarn = "# yarn lockfile v1\n";
+    for (name, file, lock) in [
+        ("member_npm", LOCK, npm),
+        ("member_bun", "bun.lock", bun),
+        ("member_pnpm", "pnpm-lock.yaml", pnpm),
+        ("member_berry", "yarn.lock", berry),
+        ("member_yarn", "yarn.lock", yarn),
+    ] {
+        let dir = project(
+            name,
+            &[
+                (".git/HEAD", ""),
+                (PKG, r#"{"workspaces":["packages/*"]}"#),
+                (file, lock),
+                ("packages/w/package.json", "{}"),
+                ("packages/w/src/a.js", ""),
+                ("tools/x/package.json", "{}"),
+                ("packages/w2/package.json", "{}"),
+            ],
+        );
+        assert_eq!(root(&dir.join("packages/w")), dir, "{name}");
+        assert_eq!(root(&dir.join("packages/w/src")), dir, "{name}");
+        // Yarn 1 names no members: its gap covers them
+        if name != "member_yarn" {
+            for other in ["tools/x", "packages/w2"] {
+                assert_eq!(root(&dir.join(other)), dir.join(other), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_specs_keep_the_lockfile_origin() {
+    let manifest = r#"{"dependencies":{"a":"catalog:","b":"^1"}}"#;
+    let lock = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: 'catalog:'\n        version: 1.0.0\n      b:\n        specifier: ^1\n        version: 1.0.0\n\n  packages/w:\n    dependencies:\n      b:\n        specifier: 'catalog:'\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n\n  b@1.0.0:\n    resolution: {integrity: sha512-x}\n";
+    let inv = run("catalog", &[(PKG, manifest), ("pnpm-lock.yaml", lock)]);
+    assert_eq!(inv.dependencies.len(), 3);
+    for dep in &inv.dependencies {
+        assert_eq!(dep.origin, Origin::Configured, "{dep:?}");
+    }
 }

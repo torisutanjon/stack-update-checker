@@ -16,22 +16,36 @@ For maintainers implementing network code. All facts checked live on 2026-12-22,
 | OSV `POST api.osv.dev/v1/querybatch`, `GET /v1/vulns/{id}` | Batch returns only `id` + `modified`, in input order | 1001 queries: 400. Pages above 1000 results per query or 3000 per batch via `next_page_token`. Docs state no rate limit. 32 MiB response cap on HTTP/1.1 | None: cache details by `id` + `modified` | GHSA data CC-BY 4.0; malicious-packages Apache 2.0 | [API](https://google.github.io/osv.dev/api/), [querybatch](https://google.github.io/osv.dev/post-v1-querybatch/), [data](https://google.github.io/osv.dev/data/) |
 | CISA KEV JSON feed | 2.0 MB (218 KB gzip), 1861 entries; mirror `cisagov/kev-data` | - | `If-None-Match` gave 200; `If-Modified-Since` gave 304 | CC0; no CISA/DHS logo | [catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) |
 
+Observed:
+
+- GitHub `affects`: about 230 names in one URL work, 280 gave 414; requests are kept to 7000 bytes. At most 10 requests and 3 pages each per scan.
+- GitHub advisories include withdrawn ones, with `withdrawn_at` set. A missing CVSS score is `0.0` with a null vector.
+- GitHub advisories page with a `Link` header whose `next` URL carries `after=`.
+- GitHub advisory data is CC-BY 4.0: attribute it. Use stays within the AUP. Advisories and releases share the 60/h quota and one machine-wide pause.
+- KEV: `If-Modified-Since` gives 304; the body has `count`, checked against the entries.
+- OSV batch: a package without advisories is answered with `{}`.
+- OSV `modified` differs in precision between the batch and the detail reply: compare neither with the other.
+- OSV `severity[].score` is a CVSS vector, not a number; the label is in `database_specific.severity`.
+- npm `dist-tags` without credentials: a public scoped name gives 200, a nonexistent scoped name 401.
+
 ## B. robots.txt ([RFC 9309](https://www.rfc-editor.org/rfc/rfc9309))
 
 Applies to HTML and feed crawling, not to documented API hosts. Never run robots logic on API hosts (`registry.npmjs.org/robots.txt` is package metadata).
+
+A crawled page or feed is cut at 512 KiB. At most 1 feed and 2 pages are read per package.
 
 | Case | Rule |
 |---|---|
 | 4xx | May crawl |
 | 5xx or unreachable | Full disallow |
 | Redirects beyond our budget of 3 | Disallow. RFC 9309 says follow at least five; 3 is a deliberate deviation |
-| Caching | At most 24 h |
+| Caching | At most 24 h; we keep it for one scan |
 | Parsing | At least 500 KiB |
 | Matching | Longest match wins; UA token is case-insensitive |
 | `Crawl-delay` | Not in the RFC. github.com sets 1 s: honour it |
 | github.com | Disallows `/*.atom$` and `/*/raw/`: use REST there |
 
-## C. Privacy classes (npm lockfile)
+## C. Privacy classes (lockfile)
 
 First match wins.
 
@@ -42,14 +56,20 @@ First match wins.
 | 3 | Resolved host is another registry | private |
 | 4 | `resolved` missing, `inBundle`, unreadable config, `${VAR}` in registry, or tarball name mismatch | unknown |
 | 5 | Unscoped; resolved and configured on npmjs | public |
-| 6 | Scoped; same conditions | npm-only: ask npm only. 200 without auth: public. 401/403/404: private |
+| 6 | Scoped; same conditions | npm-only until npm shows the name without credentials (scoped-name proof, below) |
 
-- Effective registry: CLI/env `npm_config_*`, then project, user, global `.npmrc`. An unreadable layer gives unknown.
+- Effective registry: CLI/env `npm_config_*`, then project, user, global `.npmrc`, then npm's builtin `npmrc`. An unreadable layer gives unknown.
+- If `scope` is set, npm uses that scope's registry for unscoped names: treat as unknown.
+- Config paths come from the variables npm sets for scripts. Outside `npm run` or `npm exec` everything is unknown.
 - Keep only `registry` and `@scope:registry` keys. Discard other lines at parse time; never log them.
 - Aliases use the real name.
+- Scoped-name proof: a packument already fetched, or `GET /-/package/{name}/dist-tags` without credentials. 200 with at least one tag: public. 401/404: private. Anything else (403 too) is no answer: nothing is sent, and it is asked again. At most 50 names are asked per scan; an answer is kept 30 days.
 - Only **public** goes to every provider. Private and unknown are skipped and counted; no names are sent.
 - A `registry.npmjs.org` lockfile URL alone proves nothing: npm reads it as the configured registry.
-- pnpm, Yarn, Bun: unknown until parsers exist.
+- Yarn 1 and Bun name the download host: the exact public tarball is public unless any package manager's config names another registry (then unknown).
+- Yarn 2+ and pnpm name no host for registry packages: unknown, so nothing is sent. A pnpm `tarball` on `registry.npmjs.org` counts as named.
+- A scoped registry given only on the npm command line (`--@scope:registry=`) is not exported to scripts and cannot be detected.
+- Version comparison does not consider `engines`.
 
 ## D. Safe destinations
 
@@ -58,10 +78,15 @@ First match wins.
 | Scheme and port | HTTPS, port 443. The guard rejects any explicit port other than 443, on every hop; `https_only` supplies the default |
 | Userinfo | Rejected |
 | Addresses | Reject the host if **any** resolved address is non-public |
-| Enforcement | `ureq ~3.6` custom resolver, checked on every redirect hop |
+| Enforcement | `crates/cli/src/net.rs`: ureq `~3.6` custom resolver; redirects are followed by our own loop, so every hop is checked |
 | Proxy | `proxy(None)` explicitly. If a proxy is configured, v1 skips the network and reports coverage |
 
-Non-public ranges, from `spikes/safe-destination/src/lib.rs`:
+API requests may redirect only within the same host. Crawl requests may go to any public host.
+
+- `api.github.com`: one request at a time.
+- After its rate limit, `api.github.com` is paused machine-wide (15 min to 6 h).
+
+Non-public ranges, from `crates/cli/src/net.rs`:
 
 | Family | Rule |
 |---|---|
@@ -69,13 +94,6 @@ Non-public ranges, from `spikes/safe-destination/src/lib.rs`:
 | IPv6 with embedded IPv4 (`::ffff:0:0/96`, `64:ff9b::/96`) | Judge the low 32 bits by the IPv4 rules |
 | Other IPv6 | Allowed only inside `2000::/3` |
 | IPv6 blocked inside `2000::/3` | `2001::/23`, `2001:db8::/32`, `2002::/16`, `3fff::/20` |
-
-Not proven by the spike (left to the production client):
-
-- TLS is untested: built with `default-features = false`; tests use local HTTP.
-- The production client must not expose the raw `Agent`: per-request config can override `https_only` and `proxy`.
-- `proxy_env_ignored` only proves something when run with `ALL_PROXY` set.
-- The agent builder is only used by tests.
 
 ## E. Probe
 

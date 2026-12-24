@@ -67,7 +67,7 @@ for (const [name, [cmd, base]] of Object.entries(impls)) {
 }
 
 test('percentile is nearest-rank', async () => {
-  const { percentile } = await import('./bench.mjs');
+  const { percentile } = await import('../scanner.mjs');
   const samples = [50, 15, 40, 20, 35];
   assert.equal(percentile(samples, 5), 15);
   assert.equal(percentile(samples, 30), 20);

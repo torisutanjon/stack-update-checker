@@ -1,4 +1,81 @@
-# Cached-path benchmark: Node vs Rust
+# Scanner benchmark
+
+`benchmarks/scanner.mjs` measures the real scanner against the targets of spec section 17.
+Linux only: needs Node, a Rust toolchain, `strace` and GNU `/usr/bin/time`.
+
+```sh
+cargo build --release --locked
+node benchmarks/scanner.mjs          # about 1 minute, no network
+node benchmarks/scanner.mjs --live   # real registry and advisory providers
+```
+
+The offline projects resolve from `https://npm.example.test/`, so every package is private and
+nothing is sent. Each has a hidden lockfile and its own `XDG_CACHE_HOME`. The end-to-end rows use
+the installed package layout (main and platform package under `node_modules`).
+
+## Results (2026-12-24)
+
+### Cached run (300 runs, 20 warmup)
+
+| packages | lockfile bytes | p50 ms | p95 ms | peak RSS KB | network syscalls |
+| --- | --- | --- | --- | --- | --- |
+| 100 | 30465 | 1.49 | 1.87 | 4216 | 0 |
+| 3000 | 928765 | 4.48 | 5.26 | 5560 | 0 |
+
+### First scan, private packages (20 runs, empty cache)
+
+Times come from `/usr/bin/time`, which has a 0.01 s step.
+
+| packages | p50 s | p95 s | peak RSS KB | network syscalls |
+| --- | --- | --- | --- | --- |
+| 100 | < 0.01 | < 0.01 | 4772 | 0 |
+| 3000 | 0.02 | 0.02 | 9808 | 0 |
+
+### End to end through the installed launcher (300 runs, 20 warmup)
+
+| packages | run | p50 ms | p95 ms | added p50 ms | added p95 ms |
+| --- | --- | --- | --- | --- | --- |
+| 100 | baseline `sh -c "node app.js"` | 23.09 | 37.99 | - | - |
+| 100 | wrapped | 50.19 | 58.75 | 27.10 | 20.76 |
+| 3000 | baseline `sh -c "node app.js"` | 22.86 | 27.71 | - | - |
+| 3000 | wrapped | 49.77 | 58.26 | 26.90 | 30.55 |
+
+### Live scan (15 public packages, empty cache, one run)
+
+| wall s | peak RSS KB |
+| --- | --- |
+| 32.23 | 15660 |
+
+15 findings; 14 official sources checked and 9 left for the next check, so this is a partial scan.
+
+### Targets (worst case; MB = 1,000,000 bytes)
+
+| target | measured | result |
+| --- | --- | --- |
+| cached p95 <= 10 ms | 5.26 ms | pass |
+| added startup p95 <= 50 ms | 30.55 ms | pass |
+| cached peak RSS <= 10 MB | 5560 KB | pass |
+| active peak RSS <= 30 MB | 15660 KB (live) | pass |
+| binary <= 5 MB | 3360592 B | pass |
+| scan <= 60 s | 32.23 s (live) | pass |
+
+### Environment
+
+Ubuntu 26.04.1 LTS on WSL2 (kernel 6.18.58.1), i7-13700HX (24 logical cores), 15.5 GiB RAM,
+tmpfs `/tmp`, Node v26.15.1, rustc 1.98.1.
+
+### Limits
+
+WSL2 only, warm page cache, one live run on one network.
+
+---
+
+# Historical: cached-path prototypes (2026-12-21)
+
+The tables below chose the language before the scanner existed. They measure prototypes, not the
+scanner. Their script, `bench.mjs`, became `benchmarks/scanner.mjs` and no longer runs them.
+
+## Cached-path benchmark: Node vs Rust
 
 Compares two prototypes of the check that runs on every dev start when the cache is still valid:
 `benchmarks/cached-path/node/scan.mjs` (sha256) and `benchmarks/cached-path/rust` (blake3).
@@ -12,7 +89,6 @@ Needs Linux, Node, a Rust toolchain with a C compiler, `strace` and GNU `/usr/bi
 ```sh
 cargo build --release --manifest-path benchmarks/cached-path/rust/Cargo.toml
 node --test benchmarks/cached-path/
-node benchmarks/cached-path/bench.mjs   # about 3 to 4 minutes
 ```
 
 ## Results

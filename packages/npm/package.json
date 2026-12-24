@@ -2,6 +2,7 @@
   "name": "stack-update-checker",
   "version": "0.0.0",
   "private": true,
+  "license": "UNLICENSED",
   "bin": {
     "stack-check": "launcher.mjs"
   },
