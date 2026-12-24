@@ -2214,3 +2214,20 @@ fn a_scope_turned_off_is_a_gap() {
         has(&output, gap);
     }
 }
+
+#[test]
+fn five_thousand_dependencies_finish_bounded() {
+    let names: Vec<_> = (0..5000).map(|i| format!("p{i}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let fixture = fixture("five-thousand", &names);
+    let start = std::time::Instant::now();
+    let (output, fetched) = launch(&fixture);
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    assert_eq!(fetched.len(), 5000);
+    assert!(
+        output.starts_with("[stack-check] 5000 actionable findings\n"),
+        "{output}"
+    );
+    // the report is capped, not one line per package
+    assert!(output.lines().count() < 100, "{}", output.lines().count());
+}

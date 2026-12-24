@@ -294,3 +294,35 @@ fn records() {
     });
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn terminal_escapes_in_advisory_and_page_text_are_dropped() {
+    let evil = r#"\u001b[31m"#; // as JSON writes it
+    let osv = format!(
+        r#"{{"id":"GHSA-x","aliases":["CVE{evil}"],"severity":[{{"score":"CVSS:3.1/{evil}"}}],"database_specific":{{"severity":"{evil}"}}}}"#
+    );
+    let advisory = osv::decode(osv.as_bytes()).unwrap();
+    assert!(advisory.aliases.is_empty() && advisory.cvss.is_empty());
+    assert_eq!(advisory.severity, None);
+
+    let github = format!(
+        r#"[{{"ghsa_id":"GHSA-x","identifiers":[{{"value":"CVE{evil}"}}],"cvss_severities":{{"cvss_v3":{{"vector_string":"CVSS:3.1/{evil}","score":8.1}}}}}}]"#
+    );
+    let advisory = &github::decode(github.as_bytes()).unwrap()[0];
+    assert!(advisory.aliases.is_empty() && advisory.cvss.is_empty());
+    let github = format!(r#"[{{"ghsa_id":"GHSA{evil}"}}]"#);
+    assert_eq!(github::decode(github.as_bytes()), None);
+
+    let base = "https://a.test/";
+    let feed = "<rss><item><title>a \u{1b}[31m&#x1b;&#x9b;2.0</title><link>/r\u{1b}</link></item><item><title>\u{7}b</title><link>/b</link></item></rss>";
+    let html = "<h1 id='x\u{1b}'>a &#27;[2J</h1><a href='/c&#x1b;'>c</a>";
+    let items: Vec<_> = pages::feed(feed, base)
+        .into_iter()
+        .chain(pages::html(html, base))
+        .collect();
+    assert!(!items.is_empty());
+    for item in &items {
+        let mut kept = item.title.chars().chain(item.url.chars());
+        assert!(!kept.any(char::is_control), "{item:?}");
+    }
+}

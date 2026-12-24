@@ -186,6 +186,14 @@ mod tests {
     }
 
     #[test]
+    fn terminal_escapes_in_tags_are_dropped() {
+        let body = r#"[{"tag_name":"v1\u001b[31m","published_at":"\u001b"},{"tag_name":"v2"}]"#;
+        let (client, _) = server("api.test", move |_| response("200 OK", "", body));
+        let found = github(&client, None).unwrap();
+        assert_eq!(found.list, [release("v2", None)]);
+    }
+
+    #[test]
     fn find_table() {
         let vite = "https://github.com/vitejs/vite";
         let tags = [

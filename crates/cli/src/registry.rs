@@ -176,6 +176,14 @@ mod tests {
     }
 
     #[test]
+    fn terminal_escapes_in_versions_are_rejected() {
+        let body = r#"{"name":"a","dist-tags":{"latest":"1.0.0-\u001b"},
+            "versions":{"1.0.0":{"deprecated":"\u001b[2J"},"1.0.0-\u001b":{}}}"#;
+        let printed = format!("{:?}", ok(body, "a"));
+        assert!(!printed.contains("u{1b}"), "{printed}");
+    }
+
+    #[test]
     fn parses_versions_latest_and_deprecated() {
         let body = r#"{"name":"a","dist-tags":{"latest":"4.0.0"},"versions":{
             "1.0.0":{"deprecated":"use 4"},
