@@ -205,7 +205,7 @@ test('built tarballs install and run the real checker', { skip: POSIX || (!cargo
   const json = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
 
   const meta = json(join(out, platform));
-  assert.deepEqual([meta.os, meta.cpu, meta.preferUnplugged, meta.files], [[process.platform], [process.arch], true, [CHECKER]]);
+  assert.deepEqual([meta.os, meta.cpu, meta.preferUnplugged, meta.files], [[process.platform], [process.arch], true, [CHECKER, 'THIRD-PARTY-NOTICES']]);
   assert.deepEqual(meta.libc, process.platform === 'linux' ? ['glibc'] : undefined);
   const main = json(join(out, NAME));
   assert.equal(Object.keys(main.optionalDependencies).length, 6);
