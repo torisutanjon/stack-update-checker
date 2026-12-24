@@ -8,6 +8,7 @@ fn v(s: &str) -> Version {
 
 fn packument(latest: Option<&str>, versions: &[&str], deprecated: &[&str]) -> Packument {
     Packument {
+        etag: None,
         latest: latest.map(v),
         versions: versions
             .iter()

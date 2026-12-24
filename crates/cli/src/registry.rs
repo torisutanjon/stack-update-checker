@@ -1,13 +1,11 @@
-//! npm registry client. The Agent stays private: per-request config could undo https_only and proxy(None).
+//! npm registry metadata, fetched through net.rs.
 
+use crate::net::{self, Access, Request};
 use crate::privacy::NpmName;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::BufReader;
-use std::time::Duration;
-use ureq::{Agent, Error};
 
 const BASE: &str = "https://registry.npmjs.org";
 const MAX_BODY: u64 = 64 * 1024 * 1024; // decompressed; `next` was 26 MB in 2026-12
@@ -15,90 +13,89 @@ const MAX_BODY: u64 = 64 * 1024 * 1024; // decompressed; `next` was 26 MB in 202
 #[derive(Debug, PartialEq, Eq)]
 pub enum FetchError {
     NotPublic,
-    RateLimited,
+    /// Seconds to stay away, 0 if unstated.
+    RateLimited(u64),
     Unavailable,
     Invalid,
-    /// Only the caller produces it, when `Client::new` gives None.
+    /// Only the caller produces it, when `net::Client::new` gives None.
     Proxied,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Packument {
     pub latest: Option<Version>, // dist-tags.latest, only if it is in `versions`
     pub versions: BTreeMap<Version, bool>, // value: deprecated
+    pub etag: Option<String>,
 }
 
-pub struct Client {
-    agent: Agent,
-    base: String,
+/// `old` is revalidated: 304 returns it unchanged. Bump cache::SCHEMA when this parser keeps more fields.
+pub fn packument(
+    client: &net::Client,
+    name: &NpmName,
+    old: Option<&Packument>,
+) -> Result<Packument, FetchError> {
+    fetch(client, BASE, name, old)
 }
 
-impl Client {
-    /// None when a proxy is configured: the caller must skip the network and report coverage.
-    pub fn new(env: impl IntoIterator<Item = (OsString, OsString)>) -> Option<Self> {
-        crate::net::Client::new(env).map(|_| Self::build(BASE, true))
-    }
-
-    fn build(base: &str, https_only: bool) -> Self {
-        let config = Agent::config_builder()
-            .https_only(https_only)
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(5)))
-            .user_agent(concat!("stack-update-checker/", env!("CARGO_PKG_VERSION")))
-            .build();
-        Self {
-            agent: config.into(),
-            base: base.to_owned(),
-        }
-    }
-
-    pub fn packument(&self, name: &NpmName) -> Result<Packument, FetchError> {
-        let url = format!("{}/{}", self.base, name.as_str().replace('/', "%2f"));
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("Accept", "application/vnd.npm.install-v1+json")
-            .call()
-            .map_err(|error| match error {
-                Error::StatusCode(401 | 403 | 404) => FetchError::NotPublic,
-                Error::StatusCode(429) => FetchError::RateLimited,
-                _ => FetchError::Unavailable,
-            })?;
-        // redirects arrive here
-        if response.status() != 200 {
-            return Err(FetchError::Unavailable);
-        }
-        let body = response.body_mut().with_config().limit(MAX_BODY).reader();
-        let wire: Wire = serde_json::from_reader(BufReader::new(body)).map_err(|error| {
-            if error.is_io() {
-                FetchError::Unavailable
-            } else {
-                FetchError::Invalid
-            }
+fn fetch(
+    client: &net::Client,
+    base: &str,
+    name: &NpmName,
+    old: Option<&Packument>,
+) -> Result<Packument, FetchError> {
+    let url = format!("{base}/{}", name.as_str().replace('/', "%2f"));
+    let request = Request {
+        url: &url,
+        access: Access::Api,
+        accept: "application/vnd.npm.install-v1+json",
+        limit: MAX_BODY,
+        etag: old.and_then(|old| old.etag.as_deref()),
+        modified: None,
+        json: None,
+    };
+    let reply = client
+        .send(&request, |body| {
+            Ok(serde_json::from_reader::<_, Wire>(BufReader::new(body))?)
+        })
+        .map_err(|error| match error {
+            net::Error::Status(401 | 403 | 404) => FetchError::NotPublic,
+            net::Error::RateLimited(seconds) => FetchError::RateLimited(seconds),
+            net::Error::Invalid => FetchError::Invalid,
+            _ => FetchError::Unavailable,
         })?;
-        if wire.name != name.as_str() {
-            return Err(FetchError::Invalid);
-        }
-        let versions: BTreeMap<Version, bool> = wire
-            .versions
-            .into_iter()
-            .filter_map(|(version, meta)| {
-                let deprecated = match meta.deprecated {
-                    Some(serde_json::Value::Bool(flag)) => flag,
-                    Some(serde_json::Value::String(text)) => !text.is_empty(),
-                    _ => false,
-                };
-                Some((Version::parse(&version).ok()?, deprecated))
-            })
-            .collect();
-        let latest = wire
-            .dist_tags
-            .latest
-            .and_then(|latest| Version::parse(&latest).ok())
-            .filter(|latest| versions.contains_key(latest));
-        Ok(Packument { latest, versions })
+    let Some(wire) = reply.value else {
+        return old.cloned().ok_or(FetchError::Invalid);
+    };
+    if wire.name != name.as_str() {
+        return Err(FetchError::Invalid);
     }
+    let versions: BTreeMap<Version, bool> = wire
+        .versions
+        .into_iter()
+        .filter_map(|(version, meta)| {
+            let deprecated = match meta.deprecated {
+                Some(serde_json::Value::Bool(flag)) => flag,
+                Some(serde_json::Value::String(text)) => !text.is_empty(),
+                _ => false,
+            };
+            Some((Version::parse(&version).ok()?, deprecated))
+        })
+        .collect();
+    let latest = wire
+        .dist_tags
+        .latest
+        .and_then(|latest| Version::parse(&latest).ok())
+        .filter(|latest| versions.contains_key(latest));
+    let etag = reply
+        .headers
+        .get("etag")
+        .and_then(|etag| etag.to_str().ok())
+        .map(str::to_owned);
+    Ok(Packument {
+        latest,
+        versions,
+        etag,
+    })
 }
 
 #[derive(Deserialize)]
@@ -122,59 +119,25 @@ struct Meta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
+    use crate::net::testing::{self, Requests, listener, response, serve};
 
-    /// One entry per connection, holding the request text.
-    type Requests = Arc<Mutex<Vec<String>>>;
+    const TEST_BASE: &str = "http://registry.test";
 
-    fn listener() -> (TcpListener, String) {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        (l, base)
+    /// A registry that gives the same answer every time.
+    fn registry(response: String) -> (net::Client, Requests) {
+        let (l, addr) = listener();
+        let requests = serve(l, move |_, _| response.clone());
+        (testing::client(&[("registry.test", addr)]), requests)
     }
 
-    fn serve(l: TcpListener, response: String) -> Requests {
-        let requests = Requests::default();
-        let seen = requests.clone();
-        thread::spawn(move || {
-            for stream in l.incoming() {
-                let mut stream = stream.unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0; 1024];
-                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => request.extend_from_slice(&buf[..n]),
-                    }
-                }
-                seen.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&request).into_owned());
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        requests
-    }
-
-    fn response(status: &str, headers: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    }
-
-    fn fetch(response: String, name: &str) -> (Result<Packument, FetchError>, Requests) {
-        let (l, base) = listener();
-        let requests = serve(l, response);
-        let client = Client::build(&base, false);
-        (client.packument(&NpmName::for_test(name)), requests)
+    fn fetch_one(response: String, name: &str) -> (Result<Packument, FetchError>, Requests) {
+        let (client, requests) = registry(response);
+        let name = NpmName::for_test(name);
+        (fetch(&client, TEST_BASE, &name, None), requests)
     }
 
     fn ok(body: &str, name: &str) -> Result<Packument, FetchError> {
-        fetch(response("200 OK", "", body), name).0
+        fetch_one(response("200 OK", "", body), name).0
     }
 
     fn version(text: &str) -> Version {
@@ -213,7 +176,7 @@ mod tests {
     #[test]
     fn scoped_name_is_encoded_and_headers_sent() {
         let body = r#"{"name":"@s/n","versions":{}}"#;
-        let (result, requests) = fetch(response("200 OK", "", body), "@s/n");
+        let (result, requests) = fetch_one(response("200 OK", "", body), "@s/n");
         result.unwrap();
         let request = requests.lock().unwrap()[0].to_ascii_lowercase();
         assert!(request.starts_with("get /@s%2fn http/1.1\r\n"), "{request}");
@@ -233,23 +196,49 @@ mod tests {
             ("401 Unauthorized", FetchError::NotPublic),
             ("403 Forbidden", FetchError::NotPublic),
             ("404 Not Found", FetchError::NotPublic),
-            ("429 Too Many Requests", FetchError::RateLimited),
+            ("429 Too Many Requests", FetchError::RateLimited(0)),
             ("500 Internal Server Error", FetchError::Unavailable),
         ] {
-            let (result, _) = fetch(response(status, "", ""), "a");
+            let (result, _) = fetch_one(response(status, "", ""), "a");
             assert_eq!(result, Err(expected), "{status}");
         }
     }
 
     #[test]
-    fn redirect_is_not_followed() {
-        let (b, b_base) = listener();
-        let b_requests = serve(b, response("200 OK", "", r#"{"name":"a","versions":{}}"#));
-        let location = format!("Location: {b_base}/a\r\n");
-        let (result, a_requests) = fetch(response("302 Found", &location, ""), "a");
+    fn redirect_off_host_is_not_followed() {
+        let (b, b_addr) = listener();
+        let b_requests = serve(b, |_, _| {
+            response("200 OK", "", r#"{"name":"a","versions":{}}"#)
+        });
+        let (a, a_addr) = listener();
+        let a_requests = serve(a, |_, _| {
+            response("302 Found", "Location: http://other.test/a\r\n", "")
+        });
+        let client = testing::client(&[("registry.test", a_addr), ("other.test", b_addr)]);
+        let result = fetch(&client, TEST_BASE, &NpmName::for_test("a"), None);
         assert_eq!(result, Err(FetchError::Unavailable));
         assert_eq!(a_requests.lock().unwrap().len(), 1);
         assert_eq!(b_requests.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn etag_round_trip() {
+        let (l, addr) = listener();
+        let requests = serve(l, |_, n| match n {
+            0 => response(
+                "200 OK",
+                "ETag: \"v1\"\r\n",
+                r#"{"name":"a","versions":{}}"#,
+            ),
+            _ => response("304 Not Modified", "", ""),
+        });
+        let client = testing::client(&[("registry.test", addr)]);
+        let name = NpmName::for_test("a");
+        let first = fetch(&client, TEST_BASE, &name, None).unwrap();
+        assert_eq!(first.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(fetch(&client, TEST_BASE, &name, Some(&first)), Ok(first));
+        let sent = requests.lock().unwrap()[1].to_ascii_lowercase();
+        assert!(sent.contains("\r\nif-none-match: \"v1\"\r\n"), "{sent}");
     }
 
     #[test]
@@ -263,25 +252,15 @@ mod tests {
     fn truncated_body_is_unavailable() {
         let response =
             "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"name\":";
-        let (result, _) = fetch(response.to_string(), "a");
+        let (result, _) = fetch_one(response.to_string(), "a");
         assert_eq!(result, Err(FetchError::Unavailable));
-    }
-
-    #[test]
-    fn production_client_is_locked_down() {
-        let client = Client::new([]).unwrap();
-        assert_eq!(client.base, BASE);
-        let config = client.agent.config();
-        assert!(config.https_only());
-        assert!(config.proxy().is_none());
-        assert_eq!(config.max_redirects(), 0);
     }
 
     #[test]
     #[ignore = "needs the network"]
     fn live_react() {
-        let client = Client::new([]).unwrap();
-        let packument = client.packument(&NpmName::for_test("react")).unwrap();
+        let client = net::Client::new([]).unwrap();
+        let packument = packument(&client, &NpmName::for_test("react"), None).unwrap();
         assert!(packument.latest.is_some());
     }
 }

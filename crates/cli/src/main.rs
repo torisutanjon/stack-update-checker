@@ -1,8 +1,8 @@
-use stack_check_scan::registry::{Client, FetchError};
-use stack_check_scan::scan;
-use std::cell::LazyCell;
+use stack_check_scan::registry::{self, FetchError};
+use stack_check_scan::{net, scan};
 use std::io::{IsTerminal, Write, stderr, stdout};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: stack-check-scan [--help | --version]";
@@ -36,7 +36,7 @@ fn scan_here() -> String {
     };
     let env: Vec<_> = std::env::vars_os().collect();
     // built on the first fetch only: a cached run needs no TLS setup
-    let client = LazyCell::new(|| Client::new(std::env::vars_os()));
+    let client = LazyLock::new(|| net::Client::new(std::env::vars_os()));
     let color = !cfg!(windows)
         && stderr().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
@@ -46,8 +46,8 @@ fn scan_here() -> String {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs())
     };
-    scan::run(&dir, &env, color, now, |name| match &*client {
-        Some(client) => client.packument(name),
+    scan::run(&dir, &env, color, now, |name, old| match &*client {
+        Some(client) => registry::packument(client, name, old),
         None => Err(FetchError::Proxied),
     })
 }

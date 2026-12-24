@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Barrier, Mutex};
 
 const START: u64 = 1_000_000;
 
@@ -88,30 +89,33 @@ fn newer() -> Result<Packument, FetchError> {
     Ok(Packument {
         latest: Some(version("2.0.0")),
         versions: [(version("1.0.0"), false), (version("2.0.0"), false)].into(),
+        etag: None,
     })
 }
 
-/// One launch: the output and the names that reached fetch.
+/// One launch: the output and the names that reached fetch, sorted.
 fn launch_with(
     fixture: &Fixture,
-    mut answer: impl FnMut(&str) -> Result<Packument, FetchError>,
+    answer: impl Fn(&str, Option<&Packument>) -> Result<Packument, FetchError> + Sync,
 ) -> (String, Vec<String>) {
-    let mut fetched = Vec::new();
+    let fetched = Mutex::new(Vec::new());
     let output = run(
         &fixture.project,
         &fixture.env,
         false,
         || fixture.clock.get(),
-        |name: &NpmName| {
-            fetched.push(name.as_str().to_owned());
-            answer(name.as_str())
+        |name: &NpmName, old: Option<&Packument>| {
+            fetched.lock().unwrap().push(name.as_str().to_owned());
+            answer(name.as_str(), old)
         },
     );
+    let mut fetched = fetched.into_inner().unwrap();
+    fetched.sort();
     (output, fetched)
 }
 
 fn launch(fixture: &Fixture) -> (String, Vec<String>) {
-    launch_with(fixture, |_| newer())
+    launch_with(fixture, |_, _| newer())
 }
 
 fn advance(fixture: &Fixture, seconds: u64) {
@@ -149,7 +153,7 @@ fn lockfile_change_fetches_only_the_new_dependency() {
 #[test]
 fn failure_cools_down_then_retries() {
     let fixture = fixture("cooldown", &["a"]);
-    let (output, _) = launch_with(&fixture, |_| Err(FetchError::Unavailable));
+    let (output, _) = launch_with(&fixture, |_, _| Err(FetchError::Unavailable));
     assert!(
         output.contains("Partial coverage: 1 package could not be fetched."),
         "{output}"
@@ -172,7 +176,7 @@ fn failed_refresh_keeps_the_old_finding() {
     let fixture = fixture("stale", &["a"]);
     launch(&fixture);
     advance(&fixture, TTL);
-    let (output, fetched) = launch_with(&fixture, |_| Err(FetchError::Unavailable));
+    let (output, fetched) = launch_with(&fixture, |_, _| Err(FetchError::Unavailable));
     assert_eq!(fetched, ["a"]);
     assert!(output.contains("a 1.0.0 -> 2.0.0"), "{output}");
     assert!(
@@ -194,7 +198,7 @@ fn unsendable_and_unpublished_names_are_counted_not_named() {
         ],
         &[],
     );
-    let (output, fetched) = launch_with(&fixture, |_| Err(FetchError::NotPublic));
+    let (output, fetched) = launch_with(&fixture, |_, _| Err(FetchError::NotPublic));
     assert_eq!(fetched, ["secret-gone"]);
     for gap in [
         "1 private package",
@@ -205,31 +209,6 @@ fn unsendable_and_unpublished_names_are_counted_not_named() {
     }
     assert!(!output.contains("secret"), "{output}");
     assert!(output.contains("Next check: 6h"), "{output}");
-}
-
-#[test]
-fn rate_limit_stops_fetching() {
-    let fixture = fixture("limited", &["a", "b", "c"]);
-    let (output, fetched) = launch_with(&fixture, |_| Err(FetchError::RateLimited));
-    assert_eq!(fetched, ["a"]);
-    assert!(
-        output.contains("3 packages could not be fetched"),
-        "{output}"
-    );
-}
-
-#[test]
-fn deadline_stops_fetching() {
-    let fixture = fixture("deadline", &["a", "b"]);
-    let (output, fetched) = launch_with(&fixture, |_| {
-        advance(&fixture, 61);
-        newer()
-    });
-    assert_eq!(fetched, ["a"]);
-    assert!(
-        output.contains("1 package could not be fetched"),
-        "{output}"
-    );
 }
 
 #[test]
@@ -244,7 +223,7 @@ fn not_public_on_refresh_keeps_the_old_finding() {
     let fixture = fixture("blocked", &["a"]);
     launch(&fixture);
     advance(&fixture, TTL);
-    let (output, fetched) = launch_with(&fixture, |_| Err(FetchError::NotPublic));
+    let (output, fetched) = launch_with(&fixture, |_, _| Err(FetchError::NotPublic));
     assert_eq!(fetched, ["a"]);
     assert!(output.contains("a 1.0.0 -> 2.0.0"), "{output}");
     assert!(
@@ -286,4 +265,85 @@ fn unwritable_state_fetches_nothing() {
         assert!(output.contains("No usable cache directory"), "{output}");
         assert!(fetched.is_empty());
     }
+}
+
+#[test]
+fn retry_after_sets_the_cooldown() {
+    for (name, seconds, minutes) in [("retry", 7200, 120), ("retry-max", u64::MAX, 360)] {
+        let fixture = fixture(name, &["a"]);
+        let (output, _) = launch_with(&fixture, |_, _| Err(FetchError::RateLimited(seconds)));
+        assert!(
+            output.contains(&format!("Next check: {minutes}m")),
+            "{output}"
+        );
+        advance(&fixture, minutes * 60 - 1);
+        let (output, fetched) = launch(&fixture);
+        assert!(output.contains("Next try in 1m."), "{output}");
+        assert!(fetched.is_empty());
+        advance(&fixture, 1);
+        assert_eq!(launch(&fixture).1, ["a"]);
+    }
+}
+
+#[test]
+fn old_record_is_offered_for_revalidation() {
+    let fixture = fixture("revalidate", &["a"]);
+    launch_with(&fixture, |_, old| {
+        assert_eq!(old, None);
+        newer()
+    });
+    advance(&fixture, TTL);
+    let (output, fetched) = launch_with(&fixture, |_, old| {
+        assert_eq!(old, newer().ok().as_ref());
+        newer()
+    });
+    assert_eq!(fetched, ["a"]);
+    assert!(output.contains("1 package version checked"), "{output}");
+}
+
+#[test]
+fn duplicate_names_fetch_once() {
+    let fixture = fixture("duplicate", &["a"]);
+    let manifest = r#"{"dependencies":{"a":"^1.0.0","b":"npm:a@^1.0.0"}}"#;
+    let resolved = tarball("a");
+    let lock = format!(
+        r#"{{"lockfileVersion":3,"packages":{{
+            "node_modules/a":{{"version":"1.0.0","resolved":"{resolved}"}},
+            "node_modules/b":{{"name":"a","version":"1.0.0","resolved":"{resolved}"}}}}}}"#
+    );
+    fs::write(fixture.project.join("package.json"), manifest).unwrap();
+    for file in ["package-lock.json", "node_modules/.package-lock.json"] {
+        fs::write(fixture.project.join(file), &lock).unwrap();
+    }
+    let (output, fetched) = launch(&fixture);
+    assert_eq!(fetched, ["a"]);
+    assert!(output.contains("2 package versions checked"), "{output}");
+}
+
+#[test]
+fn fetches_run_in_parallel() {
+    let fixture = fixture("parallel", &["a", "b"]);
+    // a serial scan would wait here forever
+    let barrier = Barrier::new(2);
+    let (_, fetched) = launch_with(&fixture, |_, _| {
+        barrier.wait();
+        newer()
+    });
+    assert_eq!(fetched, ["a", "b"]);
+}
+
+#[test]
+fn partial_scan_resumes() {
+    let fixture = fixture("resume", &["a", "b"]);
+    let (output, fetched) = launch_with(&fixture, |name, _| match name {
+        "a" => newer(),
+        _ => Err(FetchError::Unavailable),
+    });
+    assert_eq!(fetched, ["a", "b"]);
+    assert!(
+        output.contains("1 package could not be fetched"),
+        "{output}"
+    );
+    advance(&fixture, COOLDOWN);
+    assert_eq!(launch(&fixture).1, ["b"]);
 }

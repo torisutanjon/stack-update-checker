@@ -14,7 +14,7 @@ use std::time::Duration;
 
 pub const TTL: u64 = 6 * 60 * 60;
 pub const COOLDOWN: u64 = 15 * 60;
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
@@ -22,7 +22,7 @@ struct Project {
     schema: u32,
     fingerprint: String,
     at: u64,
-    complete: bool,
+    retry: Option<u64>, // None: complete. Some: seconds to wait before the next try
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,7 +159,7 @@ impl Cache {
             schema: SCHEMA,
             fingerprint: fingerprint.to_owned(),
             at: 0,
-            complete: false,
+            retry: Some(0),
         };
         if write(&self.project_path(), &probe).is_err() {
             return Start::Unavailable;
@@ -172,10 +172,11 @@ impl Cache {
         if record.schema != SCHEMA || record.fingerprint != fingerprint {
             return None;
         }
-        if record.complete {
-            young(record.at, now, TTL).then_some(Start::Fresh)
-        } else {
-            young(record.at, now, COOLDOWN).then(|| Start::Cooldown(COOLDOWN - (now - record.at)))
+        match record.retry {
+            None => young(record.at, now, TTL).then_some(Start::Fresh),
+            Some(wait) => {
+                young(record.at, now, wait).then(|| Start::Cooldown(wait - (now - record.at)))
+            }
         }
     }
 
@@ -185,13 +186,13 @@ impl Cache {
         lock: File,
         fingerprint: &str,
         now: u64,
-        complete: bool,
+        retry: Option<u64>,
     ) -> io::Result<()> {
         let record = Project {
             schema: SCHEMA,
             fingerprint: fingerprint.to_owned(),
             at: now,
-            complete,
+            retry,
         };
         write(&self.project_path(), &record)?;
         // ponytail: eviction is by age only, no size cap; add one if the cache grows too large
@@ -305,9 +306,9 @@ mod tests {
         }
     }
 
-    fn done(cache: &Cache, fingerprint: &str, at: u64, complete: bool) {
+    fn done(cache: &Cache, fingerprint: &str, at: u64, retry: Option<u64>) {
         let lock = scan(cache, fingerprint, at);
-        cache.finish(lock, fingerprint, at, complete).unwrap();
+        cache.finish(lock, fingerprint, at, retry).unwrap();
     }
 
     fn packument() -> Packument {
@@ -318,6 +319,7 @@ mod tests {
                 (version("1.0.0"), false),
                 (version("2.0.0-rc.1+build.5"), true),
             ]),
+            etag: Some("\"v1\"".to_owned()),
         }
     }
 
@@ -331,7 +333,7 @@ mod tests {
     #[test]
     fn ttl_boundary() {
         let (_, cache) = setup("ttl");
-        done(&cache, "f", NOW, true);
+        done(&cache, "f", NOW, None);
         assert!(matches!(cache.start("f", NOW + TTL - 1), Start::Fresh));
         assert!(matches!(cache.start("f", NOW + TTL), Start::Scan(_)));
         assert!(matches!(cache.start("f", NOW - 1), Start::Scan(_)));
@@ -340,13 +342,21 @@ mod tests {
     #[test]
     fn failure_cools_down() {
         let (_, cache) = setup("cooldown");
-        done(&cache, "f", NOW, false);
+        done(&cache, "f", NOW, Some(COOLDOWN));
         assert!(matches!(
             cache.start("f", NOW + COOLDOWN - 1),
             Start::Cooldown(1)
         ));
         assert!(matches!(cache.start("f", NOW + COOLDOWN), Start::Scan(_)));
         assert!(matches!(cache.start("g", NOW), Start::Scan(_)));
+    }
+
+    #[test]
+    fn long_retry_is_respected() {
+        let (_, cache) = setup("retry");
+        done(&cache, "f", NOW, Some(7200));
+        assert!(matches!(cache.start("f", NOW + 7199), Start::Cooldown(1)));
+        assert!(matches!(cache.start("f", NOW + 7200), Start::Scan(_)));
     }
 
     #[test]
@@ -362,12 +372,12 @@ mod tests {
     fn corrupt_or_old_schema_is_a_miss() {
         let (_, cache) = setup("corrupt");
         let name = NpmName::for_test("a");
-        done(&cache, "f", NOW, true);
+        done(&cache, "f", NOW, None);
         cache.store(&name, &packument(), NOW).unwrap();
         for folder in ["projects", "packages"] {
             let path = record(&cache, folder);
             let good = fs::read_to_string(&path).unwrap();
-            let old = good.replacen("\"schema\":1", "\"schema\":0", 1);
+            let old = good.replacen("\"schema\":2", "\"schema\":1", 1);
             assert_ne!(old, good);
             for bad in [old.as_str(), "{"] {
                 fs::write(&path, bad).unwrap();
@@ -421,7 +431,7 @@ mod tests {
         let before = take();
         let lock = scan(&cache, &before, NOW);
         fs::write(project.join("package.json"), "{}").unwrap();
-        cache.finish(lock, &before, NOW, true).unwrap();
+        cache.finish(lock, &before, NOW, None).unwrap();
         assert!(matches!(cache.start(&take(), NOW), Start::Scan(_)));
     }
 
@@ -438,7 +448,7 @@ mod tests {
     fn fresh_start_writes_nothing() {
         let (dir, cache) = setup("nothing");
         assert!(!dir.join("cache").exists());
-        done(&cache, "f", NOW, true);
+        done(&cache, "f", NOW, None);
         fs::remove_dir_all(cache.root.join("locks")).unwrap();
         assert!(matches!(cache.start("f", NOW), Start::Fresh));
         assert!(!cache.root.join("locks").exists());
@@ -466,7 +476,7 @@ mod tests {
                 files.push((path, age.is_zero()));
             }
         }
-        done(&cache, "f", NOW, true);
+        done(&cache, "f", NOW, None);
         for (path, kept) in files {
             assert_eq!(path.exists(), kept, "{}", path.display());
         }
@@ -500,7 +510,7 @@ mod tests {
     fn directories_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let (_, cache) = setup("mode");
-        done(&cache, "f", NOW, true);
+        done(&cache, "f", NOW, None);
         cache
             .store(&NpmName::for_test("a"), &packument(), NOW)
             .unwrap();

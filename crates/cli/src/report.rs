@@ -82,9 +82,9 @@ impl Finding {
 
 pub struct Report {
     pub findings: Vec<Finding>,
-    pub checked: usize,    // compared with fresh registry data
-    pub gaps: Vec<String>, // fixed text and counts only, never file content
-    pub complete: bool,
+    pub checked: usize,     // compared with fresh registry data
+    pub gaps: Vec<String>,  // fixed text and counts only, never file content
+    pub retry: Option<u64>, // None: complete. Some: seconds until the next try
 }
 
 impl Report {
@@ -119,7 +119,10 @@ impl Report {
             "{} checked on the npm registry | Security advisories are not checked yet",
             count(self.checked, "package version")
         ));
-        let next = if self.complete { "6h" } else { "15m" };
+        let next = match self.retry {
+            None => "6h".to_owned(),
+            Some(seconds) => format!("{}m", seconds.div_ceil(60)),
+        };
         lines.push(format!("Next check: {next} | No dependencies modified"));
         lines.join("\n") + "\n"
     }
@@ -187,7 +190,7 @@ mod tests {
             checked: findings.len(),
             findings,
             gaps: Vec::new(),
-            complete: true,
+            retry: None,
         }
     }
 
@@ -308,7 +311,7 @@ mod tests {
     fn nothing_checked_partial_and_incomplete() {
         let mut report = report(Vec::new());
         report.gaps = vec!["first".into(), "second".into()];
-        report.complete = false;
+        report.retry = Some(900);
         assert_eq!(
             report.render(false),
             "[stack-check] Nothing was checked.\n\

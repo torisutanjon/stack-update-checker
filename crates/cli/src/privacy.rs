@@ -9,7 +9,7 @@ use std::path::Path;
 const NPMJS: &str = "https://registry.npmjs.org";
 
 /// May be sent to registry.npmjs.org and nowhere else: a scoped name can still be private.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NpmName(String);
 
 impl NpmName {
