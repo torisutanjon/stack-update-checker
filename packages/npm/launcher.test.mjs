@@ -592,3 +592,28 @@ test('31 run -- wraps a command without init', () => {
   if (!WIN) assert.match(res.stderr, /checker-out/);
   assert.equal(cli(dir, ['run', '--']).status, 2);
 });
+
+test('32 --help and --version answer and exit 0', () => {
+  const dir = project('node app.mjs', ROOT);
+  const help = cli(dir, ['--help']);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /^usage: stack-check .*--help.*--version/);
+  const version = cli(dir, ['--version']);
+  assert.equal(version.status, 0, version.stderr);
+  assert.equal(version.stdout, `stack-update-checker ${JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version}\n`);
+});
+
+test('33 cache without clear is the launcher usage', () => {
+  const res = cli(project(), ['cache']);
+  assert.equal(res.status, 2);
+  assert.equal(res.stdout, '');
+  assert.match(res.stderr, /^usage: stack-check /);
+});
+
+test('34 a manual command with a broken package.json says it is unreadable', () => {
+  const dir = project();
+  writeFileSync(join(dir, 'package.json'), '{');
+  const res = cli(dir, ['check']);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /^stack-check: package\.json is not readable: /);
+});

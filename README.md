@@ -31,6 +31,7 @@ Add it as a dev dependency, then run `init` once to wrap your `dev` script. Ther
 | `stack-check remove [script]` | restores it |
 | `stack-check disable`, `enable` | turns the automatic check off and on |
 | `stack-check doctor` | checks the installation |
+| `stack-check --help`, `--version` | prints the usage or the version |
 | `stack-check check` | the full report; the saved one while it is still fresh |
 | `stack-check check --force` | fetches again, within the same budgets and GitHub's limit |
 | `stack-check status` | the last report and its age, offline |

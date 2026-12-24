@@ -11,6 +11,7 @@ export const VENDORED = '.stack-check/run.mjs';
 export const KEY = 'stackUpdateChecker';
 export const CHECKER = 'stack-check-scan';
 const MANUAL = ['check', 'status', 'security', 'sources', 'cache']; // answered by the checker itself
+const USAGE = 'usage: stack-check init|remove [script] | enable | disable | doctor | check [--force] | status | security | sources | cache clear | run <script> [args...] | run -- <command...> | --help | --version';
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 export const STOP_WAIT_MS = 10000;
 
@@ -233,6 +234,15 @@ export function run(dir, script, args, stopWaitMs = STOP_WAIT_MS) {
 function manual(dir, argv) {
   const binary = checkerPath(dir);
   if (!binary) {
+    try {
+      readPkg(dir); // a broken package.json also stops the lookup
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        console.error(`stack-check: package.json is not readable: ${error.message}`);
+        process.exitCode = 1;
+        return;
+      }
+    }
     console.error(`stack-check: checker not installed for ${process.platform}-${process.arch}; run stack-check doctor`);
     process.exitCode = 1;
     return;
@@ -309,12 +319,16 @@ export function main(argv, dir = process.cwd()) {
     const lines = doctor(dir);
     for (const { ok, text } of lines) console.log(`${ok ? 'ok  ' : 'FAIL'} ${text}`);
     if (lines.some((line) => !line.ok)) process.exitCode = 1;
-  } else if (MANUAL.includes(command)) {
+  } else if (command === '--help') {
+    console.log(USAGE);
+  } else if (command === '--version') {
+    console.log(`${NAME} ${JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version}`);
+  } else if (MANUAL.includes(command) && (command !== 'cache' || script === 'clear')) {
     manual(dir, argv);
   } else if (command === 'run' && script && (script !== '--' || argv.length > 2)) {
     run(dir, script, argv.slice(2));
   } else {
-    console.error('usage: stack-check init|remove [script] | enable | disable | doctor | check [--force] | status | security | sources | cache clear | run <script> [args...] | run -- <command...>');
+    console.error(USAGE);
     process.exitCode = 2;
   }
 }
