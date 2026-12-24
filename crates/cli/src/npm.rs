@@ -25,6 +25,10 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Npmjs,
+    /// The lockfile names npmjs as the real download host.
+    Fetched,
+    /// From the configured registry, which the lockfile does not name.
+    Configured,
     Elsewhere,
     Unproven,
 }

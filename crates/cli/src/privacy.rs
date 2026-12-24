@@ -56,26 +56,31 @@ pub enum Privacy {
     Unknown,
 }
 
-/// "registry" or "@scope:registry" -> is it npmjs. None: config unknown.
-pub struct Registries(Option<HashMap<String, bool>>);
+pub struct Registries {
+    /// "registry" or "@scope:registry" -> is it npmjs. None: npm config unknown.
+    npm: Option<HashMap<String, bool>>,
+    /// Some package manager's config names a registry other than npmjs.
+    other: bool,
+}
 
 impl Registries {
     pub fn load(dir: &Path, env: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        Self(layers(dir, env))
+        let env: Vec<_> = env.into_iter().collect();
+        Self {
+            other: names_other_registry(dir, &env),
+            npm: layers(dir, env),
+        }
     }
 
     /// Effective config in a stable order, for the cache fingerprint.
     pub(crate) fn key(&self) -> String {
-        format!(
-            "{:?}",
-            self.0
-                .as_ref()
-                .map(|map| map.iter().collect::<BTreeMap<_, _>>())
-        )
+        let npm = self.npm.as_ref();
+        let npm = npm.map(|map| map.iter().collect::<BTreeMap<_, _>>());
+        format!("{npm:?} {}", self.other)
     }
 
     pub fn classify(&self, dep: &Dependency) -> Privacy {
-        let configured = self.0.as_ref().map(|map| {
+        let configured = self.npm.as_ref().map(|map| {
             dep.name
                 .split_once('/')
                 .and_then(|(scope, _)| map.get(&format!("{scope}:registry")))
@@ -83,14 +88,72 @@ impl Registries {
                 .copied()
                 .unwrap_or(true)
         });
-        if dep.origin == Origin::Elsewhere || configured == Some(false) {
-            Privacy::Private
-        } else if dep.origin == Origin::Unproven || configured.is_none() {
-            Privacy::Unknown
-        } else {
-            Privacy::Npm(NpmName(dep.name.clone()))
+        let public = || Privacy::Npm(NpmName(dep.name.clone()));
+        match dep.origin {
+            Origin::Elsewhere => Privacy::Private,
+            _ if configured == Some(false) => Privacy::Private,
+            Origin::Configured | Origin::Unproven => Privacy::Unknown,
+            Origin::Fetched if self.other => Privacy::Unknown,
+            Origin::Fetched => public(),
+            Origin::Npmjs if configured.is_none() => Privacy::Unknown,
+            Origin::Npmjs => public(),
         }
     }
+}
+
+/// Reads every package manager's config. No line is kept or printed: it may hold credentials.
+fn names_other_registry(dir: &Path, env: &[(OsString, OsString)]) -> bool {
+    let in_env = env.iter().any(|(key, value)| {
+        key.to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("registry")
+            && !value.is_empty()
+            && !public_registry(&value.to_string_lossy())
+    });
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = env
+        .iter()
+        .find(|(key, value)| key == home && !value.is_empty())
+        .map(|(_, value)| Path::new(value));
+    let project = [
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "bunfig.toml",
+        "pnpm-workspace.yaml",
+    ]
+    .map(|file| dir.join(file));
+    let user = home.into_iter().flat_map(|home| {
+        [".npmrc", ".yarnrc", ".yarnrc.yml", ".bunfig.toml"].map(|file| home.join(file))
+    });
+    in_env
+        || project
+            .into_iter()
+            .chain(user)
+            .any(|file| match npm::read(&file) {
+                Err(ReadError::Missing) => false,
+                Err(_) => true,
+                Ok(bytes) => std::str::from_utf8(&bytes).map_or(true, |text| {
+                    text.split(['\r', '\n']).map(str::trim).any(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        !line.starts_with(['#', ';'])
+                            && (lower.contains("registr") || lower.contains("scope"))
+                            && !public_registry(&lower)
+                    })
+                }),
+            })
+}
+
+/// Holds a URL whose host is exactly npmjs or its Yarn mirror.
+fn public_registry(text: &str) -> bool {
+    ["//registry.npmjs.org", "//registry.yarnpkg.com"]
+        .iter()
+        .any(|host| {
+            text.match_indices(host).any(|(at, _)| {
+                let next = text[at + host.len()..].chars().next();
+                next.is_none_or(|c| c.is_whitespace() || "/\"':".contains(c))
+            })
+        })
 }
 
 fn is_registry(key: &str) -> bool {

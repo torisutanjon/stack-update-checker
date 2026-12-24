@@ -234,3 +234,86 @@ fn accepted_npmjs_spellings() {
     );
     assert_eq!(classify(&http, "a"), Privacy::Private);
 }
+
+fn fetched(registries: &Registries) -> Privacy {
+    registries.classify(&dep("a", Origin::Fetched))
+}
+
+fn is_npm(privacy: Privacy) -> bool {
+    matches!(privacy, Privacy::Npm(_))
+}
+
+fn home_var(dir: &Path) -> (OsString, OsString) {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    var(key, dir.join("home"))
+}
+
+#[test]
+fn fetched_needs_no_npm_config() {
+    let dir = project("fetched_bare", &[]);
+    let registries = Registries::load(&dir, []);
+    assert!(is_npm(fetched(&registries)));
+    assert_eq!(classify(&registries, "a"), Privacy::Unknown);
+}
+
+#[test]
+fn fetched_is_unknown_when_a_config_names_another_registry() {
+    let line = "npmRegistryServer: \"https://npm.corp.example/\"\n";
+    let files = [
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "bunfig.toml",
+        "pnpm-workspace.yaml",
+        "home/.npmrc",
+        "home/.yarnrc",
+        "home/.yarnrc.yml",
+        "home/.bunfig.toml",
+    ];
+    for file in files {
+        let test_name = format!("other_{}", file.replace('/', "_"));
+        let dir = project(&test_name, &[(file, line)]);
+        let registries = Registries::load(&dir, [home_var(&dir)]);
+        assert_eq!(fetched(&registries), Privacy::Unknown, "{file}");
+    }
+    let lines = [
+        "@corp:registry=https://npm.corp.example/\n",
+        "[install.scopes]\n",
+        "registry=https://registry.npmjs.org.corp.example/\n",
+        "registry=https://npm.corp.example/api/registry.npmjs.org/\n",
+    ];
+    for (index, contents) in lines.into_iter().enumerate() {
+        let dir = project(&format!("other_line_{index}"), &[(".npmrc", contents)]);
+        let registries = Registries::load(&dir, []);
+        assert_eq!(fetched(&registries), Privacy::Unknown, "{contents}");
+    }
+    let dir = project("other_env", &[]);
+    for key in ["npm_config_registry", "YARN_NPM_REGISTRY_SERVER"] {
+        let registries = Registries::load(&dir, [var(key, "https://npm.corp.example/")]);
+        assert_ne!(fetched(&registries), fetched(&Registries::load(&dir, [])));
+        assert!(!is_npm(fetched(&registries)), "{key}");
+    }
+    let dir = project("other_unreadable", &[(".npmrc/file", "")]);
+    assert_eq!(fetched(&Registries::load(&dir, [])), Privacy::Unknown);
+    let dir = project("other_not_utf8", &[]);
+    fs::write(dir.join(".yarnrc"), [0xff, 0xfe]).unwrap();
+    assert_eq!(fetched(&Registries::load(&dir, [])), Privacy::Unknown);
+}
+
+#[test]
+fn npmjs_auth_line_is_not_another_registry() {
+    let contents = "# registry=https://npm.corp.example/\n\
+        //registry.npmjs.org/:_authToken=${T}\n\
+        registry=https://registry.npmjs.org\n\
+        npmRegistryServer: \"https://registry.yarnpkg.com\"\n";
+    let dir = project("npmjs_auth", &[(".npmrc", contents)]);
+    let env = [var("npm_config_registry", "https://registry.npmjs.org/")];
+    assert!(is_npm(fetched(&Registries::load(&dir, env))));
+}
+
+#[test]
+fn configured_is_unknown_even_with_npm_config() {
+    let registries = load("configured", &[], vec![]);
+    let configured = registries.classify(&dep("a", Origin::Configured));
+    assert_eq!(configured, Privacy::Unknown);
+}
