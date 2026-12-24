@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CHECKER, KEY, NAME, VENDORED, checkerPath, main, readPkg, scriptShell, setEnabled, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
+import { CHECKER, KEY, NAME, VENDORED, checkerPath, cmdQuote, readPkg, scriptShell, setEnabled, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
 
 const LAUNCHER = fileURLToPath(new URL('./launcher.mjs', import.meta.url));
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
@@ -427,14 +427,13 @@ test('22 init and remove write through a package.json symlink', () => {
   assert.equal(readFileSync(target, 'utf8'), text);
 });
 
-test('23 init is refused on Windows, remove is not', (t) => {
-  t.mock.method(console, 'log', () => {});
-  const dir = project();
-  assert.throws(() => main(['init'], dir, 'win32'), /Windows is not supported yet/);
-  assert.deepEqual(readdirSync(dir).sort(), ['app.mjs', 'package.json']);
-  const done = ready();
-  main(['remove'], done, 'win32');
-  assert.equal(JSON.parse(read(done, 'package.json')).scripts.dev, 'node app.mjs');
+test('23 cmdQuote quotes for cmd.exe and refuses what it cannot pass', () => {
+  assert.equal(cmdQuote('--port=3'), '--port=3');
+  assert.equal(cmdQuote('a\\b'), 'a\\b');
+  for (const arg of ['a b', 'x&y', 'x^y', "it's"]) assert.equal(cmdQuote(arg), `"${arg}"`);
+  assert.equal(cmdQuote(''), '""');
+  assert.equal(cmdQuote('c:\\d e\\'), '"c:\\d e\\\\"');
+  for (const arg of ['a"b', '%PATH%', 'a\rb', 'a\nb']) assert.throws(() => cmdQuote(arg), /cannot be passed on Windows/);
 });
 
 test('24 a checker on PATH is ignored', () => {

@@ -21,6 +21,12 @@ export function shellQuote(arg) {
   return /^[\w\-./:=@%^,+]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`;
 }
 
+// cmd.exe expands %VAR% even inside quotes, so some arguments cannot be passed at all
+export function cmdQuote(arg) {
+  if (/["%\r\n]/.test(arg)) throw new Error('this argument cannot be passed on Windows');
+  return /^[\w\-./:=@,+\\]+$/.test(arg) ? arg : `"${arg.replace(/\\+$/, '$&$&')}"`;
+}
+
 export function wrapPkg(pkg, script = 'dev') {
   const command = pkg.scripts?.[script];
   if (typeof command !== 'string') throw new Error(`no "${script}" script`);
@@ -166,10 +172,9 @@ export function run(dir, script, args) {
     console.error(`stack-check: no stored "${script}" script; run \`stack-check init\``);
     process.exit(1);
   }
-  const app = spawn(original + args.map((a) => ' ' + shellQuote(a)).join(''), {
-    stdio: 'inherit',
-    shell: scriptShell(),
-  });
+  const shell = scriptShell();
+  const quote = shell === true ? cmdQuote : shellQuote; // true: cmd.exe
+  const app = spawn(original + args.map((a) => ' ' + quote(a)).join(''), { stdio: 'inherit', shell });
   let checker;
   const binary = checkerPath(dir);
   if (binary && !process.env.CI && process.env.NODE_ENV !== 'production' && pkg[KEY]?.enabled !== false) {
@@ -185,6 +190,8 @@ export function run(dir, script, args) {
   const forwards = SIGNALS.map((signal) => [
     signal,
     () => {
+      // Windows delivers Ctrl+C to the whole console itself; kill() there would end the app outright
+      if (process.platform === 'win32') return;
       signalled = true;
       // Ctrl+C already reached the whole terminal group; only note who has to finish
       const direct = signal !== 'SIGINT' || !process.stdin.isTTY;
@@ -213,10 +220,9 @@ export function run(dir, script, args) {
   });
 }
 
-export function main(argv, dir = process.cwd(), platform = process.platform) {
+export function main(argv, dir = process.cwd()) {
   const [command, script] = argv;
   if (command === 'init') {
-    if (platform === 'win32') throw new Error('Windows is not supported yet'); // shellQuote is POSIX only
     if (!existsSync(join(dir, 'package.json'))) throw new Error('no package.json here');
     const fmt = readPkg(dir);
     const { pkg, changed } = wrapPkg(fmt.pkg, script); // throws before anything is created
