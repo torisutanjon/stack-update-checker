@@ -186,6 +186,7 @@ fn check(
     Report {
         findings,
         checked,
+        advised: 0,
         sources: notes.checked,
         gaps,
         // a source that failed is asked again on the usual schedule

@@ -10,5 +10,6 @@ pub mod releases;
 pub mod report;
 pub mod robots;
 pub mod scan;
+pub mod security;
 pub mod sources;
 pub mod version;

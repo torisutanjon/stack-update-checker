@@ -221,7 +221,7 @@ fn silent_until_the_ttl_passes() {
     let fixture = fixture("ttl", &["a"]);
     let (output, fetched) = launch(&fixture);
     assert!(
-        output.starts_with("[stack-check] 1 actionable update\n"),
+        output.starts_with("[stack-check] 1 actionable finding\n"),
         "{output}"
     );
     assert_eq!(fetched, ["a"]);
