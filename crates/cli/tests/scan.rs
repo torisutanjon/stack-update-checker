@@ -965,6 +965,8 @@ fn detail(id: &str) -> Result<Advisory, net::Error> {
         id: id.to_owned(),
         aliases: Vec::new(),
         withdrawn: false,
+        severity: None,
+        cvss: Vec::new(),
         packages: ["a", "deep"]
             .map(|name| (name.to_owned(), affected.clone()))
             .into(),

@@ -153,7 +153,7 @@ fn send<T: DeserializeOwned>(
     reply.value.ok_or(net::Error::Invalid)
 }
 
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     (1..=100).contains(&text.len())
         && text
             .bytes()
@@ -189,15 +189,72 @@ pub struct Affected {
     pub unclear: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub(crate) fn label(text: &str) -> Option<Self> {
+        Some(match text.to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "moderate" | "medium" => Self::Medium,
+            "high" => Self::High,
+            "critical" => Self::Critical,
+            _ => return None,
+        })
+    }
+
+    /// CVSS v3 and v4 share these bands.
+    fn band(tenths: u8) -> Option<Self> {
+        Some(match tenths {
+            1..=39 => Self::Low,
+            40..=69 => Self::Medium,
+            70..=89 => Self::High,
+            90..=100 => Self::Critical,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cvss {
+    pub vector: String,
+    pub tenths: Option<u8>, // 81 = 8.1
+}
+
+impl Cvss {
+    /// None unless a v3 or v4 vector that is safe to print.
+    pub(crate) fn new(vector: String, tenths: Option<u8>) -> Option<Self> {
+        let safe = (vector.starts_with("CVSS:3.") || vector.starts_with("CVSS:4."))
+            && vector.len() <= 300
+            && vector
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b":./".contains(&b));
+        safe.then_some(Self { vector, tenths })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Advisory {
     pub id: String,
     pub aliases: Vec<String>,
     pub withdrawn: bool,
     pub packages: BTreeMap<String, Affected>, // npm only
+    pub severity: Option<Severity>,
+    pub cvss: Vec<Cvss>,
 }
 
 impl Advisory {
+    /// The higher of the label and the band of each score.
+    pub fn worst(&self) -> Option<Severity> {
+        let scored = self.cvss.iter().filter_map(|cvss| cvss.tenths);
+        scored.filter_map(Severity::band).chain(self.severity).max()
+    }
+
     pub fn malicious(&self) -> bool {
         self.id.starts_with("MAL-")
     }
@@ -252,6 +309,15 @@ fn fetch_advisory(client: &net::Client, base: &str, id: &str) -> Result<Advisory
         aliases: wire.aliases.into_iter().filter(|a| is_id(a)).collect(),
         withdrawn: wire.withdrawn.is_some(),
         packages,
+        severity: wire
+            .database_specific
+            .as_ref()
+            .and_then(|specific| Severity::label(specific.get("severity")?.as_str()?)),
+        cvss: wire
+            .severity
+            .into_iter()
+            .filter_map(|severity| Cvss::new(severity.score, None))
+            .collect(),
     })
 }
 
@@ -263,6 +329,14 @@ struct Wire {
     aliases: Vec<String>,
     #[serde(default)]
     affected: Vec<Entry>,
+    #[serde(default)]
+    severity: Vec<Scored>,
+    database_specific: Option<serde_json::Value>, // its shape differs between databases
+}
+
+#[derive(Deserialize)]
+struct Scored {
+    score: String,
 }
 
 #[derive(Deserialize)]
@@ -642,6 +716,72 @@ mod tests {
             Err(net::Error::Invalid)
         );
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn band_edges() {
+        for (tenths, expected) in [
+            (39, Some(Severity::Low)),
+            (40, Some(Severity::Medium)),
+            (69, Some(Severity::Medium)),
+            (70, Some(Severity::High)),
+            (89, Some(Severity::High)),
+            (90, Some(Severity::Critical)),
+            (0, None),
+            (101, None),
+        ] {
+            assert_eq!(Severity::band(tenths), expected, "{tenths}");
+        }
+    }
+
+    fn scored(severity: Value, database: &str) -> Advisory {
+        let body = json!({
+            "id": "GHSA-x",
+            "severity": severity,
+            "database_specific": {"severity": database},
+        });
+        let (client, _) = server(move |_, _| ok(&body));
+        fetch_advisory(&client, TEST_BASE, "GHSA-x").unwrap()
+    }
+
+    #[test]
+    fn cvss_v2_is_ignored() {
+        let long = format!("CVSS:3.1/{}", "A".repeat(300));
+        let advisory = scored(
+            json!([
+                {"type": "CVSS_V2", "score": "AV:N/AC:L/Au:N/C:P/I:P/A:P"},
+                {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/\u{1b}[31m"},
+                {"type": "CVSS_V3", "score": long},
+                {"type": "CVSS_V4", "score": "CVSS:4.0/AV:N"},
+            ]),
+            "unrated",
+        );
+        let kept = Cvss {
+            vector: "CVSS:4.0/AV:N".to_owned(),
+            tenths: None,
+        };
+        assert_eq!(advisory.cvss, [kept]);
+        assert_eq!((advisory.severity, advisory.worst()), (None, None));
+        for (label, expected) in [
+            ("LOW", Severity::Low),
+            ("moderate", Severity::Medium),
+            ("Medium", Severity::Medium),
+            ("HIGH", Severity::High),
+            ("Critical", Severity::Critical),
+        ] {
+            assert_eq!(scored(json!([]), label).worst(), Some(expected), "{label}");
+        }
+    }
+
+    #[test]
+    fn label_and_score_conflict_takes_the_higher() {
+        let mut advisory = scored(json!([]), "low");
+        let cvss = |tenths| Cvss::new("CVSS:3.1/AV:N".to_owned(), Some(tenths)).unwrap();
+        advisory.cvss = vec![cvss(20), cvss(95)];
+        assert_eq!(advisory.worst(), Some(Severity::Critical));
+        advisory.severity = Some(Severity::High);
+        advisory.cvss = vec![cvss(20)];
+        assert_eq!(advisory.worst(), Some(Severity::High));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod github;
 pub mod markup;
 pub mod net;
 pub mod npm;

@@ -410,6 +410,8 @@ mod tests {
             id: id.to_owned(),
             aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
             withdrawn: false,
+            severity: None,
+            cvss: Vec::new(),
             packages: [("a".to_owned(), affected)].into(),
         };
         (id.to_owned(), Some(advisory))
