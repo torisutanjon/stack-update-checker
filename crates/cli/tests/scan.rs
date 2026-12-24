@@ -1,11 +1,12 @@
 use semver::Version;
 use stack_check_scan::cache::{COOLDOWN, TTL};
 use stack_check_scan::net;
+use stack_check_scan::pages::{Item, Page};
 use stack_check_scan::privacy::NpmName;
 use stack_check_scan::registry::{FetchError, Packument};
 use stack_check_scan::releases::{Release, Releases};
 use stack_check_scan::scan::{Fetch, run};
-use stack_check_scan::sources::Sources;
+use stack_check_scan::sources::{Site, Sources};
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
@@ -101,18 +102,25 @@ type PackumentAnswer<'a> =
 type SourcesAnswer<'a> = &'a (dyn Fn(&str) -> Result<Sources, net::Error> + Sync);
 type ReleasesAnswer<'a> = &'a (dyn Fn(&str) -> Result<Releases, net::Error> + Sync);
 
+type SiteAnswer<'a> = &'a (dyn Fn(&str) -> Result<Site, net::Error> + Sync);
+type PageAnswer<'a> = &'a (dyn Fn(&str) -> Result<Page, net::Error> + Sync);
+
 /// What reached each fetch, sorted.
 #[derive(Debug, Default, PartialEq)]
 struct Calls {
     packuments: Vec<String>,
     sources: Vec<String>,
     releases: Vec<String>,
+    sites: Vec<String>,
+    pages: Vec<String>,
 }
 
 struct Fake<'a> {
     packument: PackumentAnswer<'a>,
     sources: SourcesAnswer<'a>,
     releases: ReleasesAnswer<'a>,
+    site: SiteAnswer<'a>,
+    page: PageAnswer<'a>,
     calls: &'a Mutex<Calls>,
 }
 
@@ -133,6 +141,16 @@ impl Fetch for Fake<'_> {
         self.calls.lock().unwrap().releases.push(repo.to_owned());
         (self.releases)(repo)
     }
+
+    fn site(&self, url: &str) -> Result<Site, net::Error> {
+        self.calls.lock().unwrap().sites.push(url.to_owned());
+        (self.site)(url)
+    }
+
+    fn page(&self, url: &str, _: Option<&Page>) -> Result<Page, net::Error> {
+        self.calls.lock().unwrap().pages.push(url.to_owned());
+        (self.page)(url)
+    }
 }
 
 fn launch_all(
@@ -141,11 +159,26 @@ fn launch_all(
     sources: SourcesAnswer,
     releases: ReleasesAnswer,
 ) -> (String, Calls) {
+    let site = |_: &str| Ok(Site::default());
+    let page = |_: &str| Ok(Page::default());
+    launch_crawl(fixture, packument, sources, releases, &site, &page)
+}
+
+fn launch_crawl(
+    fixture: &Fixture,
+    packument: PackumentAnswer,
+    sources: SourcesAnswer,
+    releases: ReleasesAnswer,
+    site: SiteAnswer,
+    page: PageAnswer,
+) -> (String, Calls) {
     let calls = Mutex::new(Calls::default());
     let fake = Fake {
         packument,
         sources,
         releases,
+        site,
+        page,
         calls: &calls,
     };
     let output = run(
@@ -159,6 +192,8 @@ fn launch_all(
     calls.packuments.sort();
     calls.sources.sort();
     calls.releases.sort();
+    calls.sites.sort();
+    calls.pages.sort();
     (output, calls)
 }
 
@@ -485,7 +520,7 @@ fn no_source_calls_without_a_fresh_finding() {
         ],
         &[],
     );
-    let (output, calls) = launch_all(
+    let (output, calls) = launch_crawl(
         &fixture,
         &|name, _| match name {
             "gone" => Err(FetchError::NotPublic),
@@ -496,12 +531,15 @@ fn no_source_calls_without_a_fresh_finding() {
                 packument
             }),
         },
-        &found,
+        &|_| homepage(),
         &|_| released("v2.0.0", None),
+        &|_| feed_site(),
+        &|_| page(&[]),
     );
     assert!(output.contains("stale 1.0.0 -> 2.0.0"), "{output}");
     assert_eq!(calls.packuments, ["gone", "same", "stale"]);
     assert_eq!((calls.sources, calls.releases), (vec![], vec![]));
+    assert_eq!((calls.sites, calls.pages), (vec![], vec![]));
 }
 
 #[test]
@@ -625,4 +663,191 @@ fn package_without_a_repository_is_counted() {
         output.contains("https://www.npmjs.com/package/a"),
         "{output}"
     );
+}
+
+const SITE: &str = "https://a.test";
+const FEED: &str = "https://a.test/feed.xml";
+
+/// A package known only by its homepage.
+fn homepage() -> Result<Sources, net::Error> {
+    Ok(Sources {
+        site: Some(SITE.to_owned()),
+        ..Sources::default()
+    })
+}
+
+fn feed_site() -> Result<Site, net::Error> {
+    Ok(Site {
+        feed: Some(FEED.to_owned()),
+        pages: Vec::new(),
+    })
+}
+
+/// (title, path, date)
+fn page(items: &[(&str, &str, Option<&str>)]) -> Result<Page, net::Error> {
+    let items = items
+        .iter()
+        .map(|(title, path, date)| Item {
+            title: (*title).to_owned(),
+            url: format!("{SITE}/{path}"),
+            date: date.map(str::to_owned),
+        })
+        .collect();
+    Ok(Page {
+        items,
+        ..Page::default()
+    })
+}
+
+/// Installed 1.0.0, latest as given.
+fn latest(text: &str, deprecated: bool) -> Result<Packument, FetchError> {
+    let version = |text| Version::parse(text).unwrap();
+    Ok(Packument {
+        latest: Some(version(text)),
+        versions: [(version("1.0.0"), deprecated), (version(text), deprecated)].into(),
+        etag: None,
+    })
+}
+
+/// A launch where every package has only a homepage with a feed.
+fn launch_site(
+    fixture: &Fixture,
+    version: &str,
+    site: SiteAnswer,
+    feed: PageAnswer,
+) -> (String, Calls) {
+    launch_crawl(
+        fixture,
+        &|_, _| latest(version, false),
+        &|_| homepage(),
+        &|_| Ok(Releases::default()),
+        site,
+        feed,
+    )
+}
+
+#[test]
+fn unknown_package_goes_from_homepage_to_an_end_of_life_line() {
+    let fixture = fixture("crawl-eol", &["a"]);
+    let (output, calls) = launch_site(&fixture, "2.0.0", &|_| feed_site(), &|_| {
+        page(&[("a 1.x end of life", "eol", None)])
+    });
+    let line = "MID   a 1.0.0 -> 2.0.0 | major release | end of life notice: https://a.test/eol | https://www.npmjs.com/package/a\n";
+    assert!(output.contains(line), "{output}");
+    assert!(output.contains("1 official source checked"), "{output}");
+    assert_eq!(
+        (calls.sites, calls.pages),
+        (vec![SITE.into()], vec![FEED.into()])
+    );
+}
+
+#[test]
+fn announcement_fills_the_link_before_which_the_notice_stands() {
+    let fixture = fixture("crawl-notes", &["a"]);
+    let (output, _) = launch_site(&fixture, "2.0.0", &|_| feed_site(), &|_| {
+        page(&[
+            ("a 2.0 beta", "beta", None),
+            ("a 2.0 is out", "two", Some("2025-06-03")),
+            ("End of life for a v1", "eol", None),
+        ])
+    });
+    let line = "MID   a 1.0.0 -> 2.0.0 | major release | released 2025-06-03 | end of life notice: https://a.test/eol | https://a.test/two\n";
+    assert!(output.contains(line), "{output}");
+}
+
+#[test]
+fn low_finding_with_a_notice_is_raised_and_sorted_first() {
+    let fixture = fixture("crawl-raise", &["a", "b"]);
+    let (output, calls) = launch_site(&fixture, "1.0.1", &|_| feed_site(), &|_| {
+        page(&[("b 1 is no longer maintained", "eol", None)])
+    });
+    let raised = output.find("\nMID   b 1.0.0").expect("raised");
+    assert!(
+        raised < output.find("\nLOW   a 1.0.0").expect("low"),
+        "{output}"
+    );
+    // two packages, one site
+    assert_eq!(
+        (calls.sites, calls.pages),
+        (vec![SITE.into()], vec![FEED.into()])
+    );
+}
+
+#[test]
+fn minor_update_with_a_release_link_is_not_crawled() {
+    let fixture = fixture("crawl-skip", &["a"]);
+    let (output, calls) = launch_crawl(
+        &fixture,
+        &|_, _| latest("1.1.0", false),
+        &|_| {
+            Ok(Sources {
+                site: Some(SITE.to_owned()),
+                ..found("a")?
+            })
+        },
+        &|_| released("v1.1.0", None),
+        &|_| feed_site(),
+        &|_| page(&[]),
+    );
+    assert!(output.contains("/o/a/releases/tag/v1.1.0"), "{output}");
+    assert_eq!((calls.sites, calls.pages), (vec![], vec![]));
+}
+
+#[test]
+fn deprecated_without_an_update_is_crawled_but_has_no_release_lookup() {
+    let fixture = fixture("crawl-deprecated", &["a"]);
+    let (output, calls) = launch_crawl(
+        &fixture,
+        &|_, _| latest("1.0.0", true),
+        &|_| {
+            Ok(Sources {
+                site: Some(SITE.to_owned()),
+                ..found("a")?
+            })
+        },
+        &|_| released("v1.0.0", None),
+        &|_| feed_site(),
+        &|_| page(&[("a 1 EOL", "eol", None)]),
+    );
+    assert!(
+        output.contains("deprecated | end of life notice: https://a.test/eol | "),
+        "{output}"
+    );
+    assert!(calls.releases.is_empty());
+    assert_eq!(calls.pages, [FEED]);
+}
+
+#[test]
+fn website_limit_is_a_gap_and_keeps_the_usual_schedule() {
+    for (name, site_limited) in [("crawl-429-site", true), ("crawl-429-page", false)] {
+        let fixture = fixture(name, &["a"]);
+        let limited = || net::Error::RateLimited(7200);
+        let (output, _) = launch_site(
+            &fixture,
+            "2.0.0",
+            &|_| {
+                if site_limited {
+                    Err(limited())
+                } else {
+                    feed_site()
+                }
+            },
+            &|_| Err(limited()),
+        );
+        assert!(output.contains("1 source could not be read"), "{output}");
+        assert!(output.contains("Next check: 6h"), "{output}");
+    }
+}
+
+#[test]
+fn spent_budget_on_a_website_comes_back_soon() {
+    let fixture = fixture("crawl-budget", &["a"]);
+    let (output, _) = launch_site(&fixture, "2.0.0", &|_| feed_site(), &|_| {
+        Err(net::Error::Budget)
+    });
+    assert!(
+        output.contains("1 source left for the next check"),
+        "{output}"
+    );
+    assert!(output.contains("Next check: 15m"), "{output}");
 }

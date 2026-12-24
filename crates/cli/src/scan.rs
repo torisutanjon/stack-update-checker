@@ -3,12 +3,13 @@
 use crate::cache::{self, COOLDOWN, Cache, Start, TTL};
 use crate::net;
 use crate::npm::{self, Dependency, Inventory, Kind, Origin};
+use crate::pages::{self, Page};
 use crate::privacy::{NpmName, Privacy, Registries};
 use crate::registry::{FetchError, Packument};
 use crate::releases::{self, Releases};
-use crate::report::{Finding, Report, count, describe};
-use crate::sources::{self, Sources};
-use crate::version::assess;
+use crate::report::{Finding, Report, Urgency, count, describe};
+use crate::sources::{self, Site, Sources};
+use crate::version::{Change, assess};
 use semver::Version;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,6 +30,8 @@ pub trait Fetch: Sync {
     fn packument(&self, name: &NpmName, old: Option<&Packument>) -> Result<Packument, FetchError>;
     fn sources(&self, name: &NpmName) -> Result<Sources, net::Error>;
     fn releases(&self, repo: &str, old: Option<&Releases>) -> Result<Releases, net::Error>;
+    fn site(&self, url: &str) -> Result<Site, net::Error>;
+    fn page(&self, url: &str, old: Option<&Page>) -> Result<Page, net::Error>;
 }
 
 /// Text to print; empty means stay silent.
@@ -199,7 +202,7 @@ struct Notes {
     unknown: usize, // packages with no repository
 }
 
-/// Links the `fresh` findings to the release of the version they suggest.
+/// Links the `fresh` findings to the release of the version they suggest, then reads official sites.
 fn annotate(
     findings: &mut [Finding],
     mut fresh: Vec<usize>,
@@ -226,7 +229,8 @@ fn annotate(
 
     let mut unknown = BTreeSet::new();
     let mut repos = Vec::new();
-    for &at in &fresh {
+    // deprecated without an update: no release to link
+    for &at in fresh.iter().filter(|&&at| findings[at].update.is_some()) {
         let name = &findings[at].name;
         match known.got.get(name).map(|sources| &sources.repo) {
             Some(Some(repo)) => repos.push(repo.clone()),
@@ -261,7 +265,7 @@ fn annotate(
         let _ = cache.put("hosts", GITHUB, &(now() + limit), now());
     }
 
-    for at in fresh {
+    for &at in &fresh {
         let finding = &mut findings[at];
         let notes = finding.update.as_ref().and_then(|update| {
             let sources = known.got.get(&finding.name)?;
@@ -278,12 +282,99 @@ fn annotate(
         finding.notes = notes;
     }
 
+    let crawled = crawl(findings, &fresh, &known.got, cache, now, fetch);
+
     Notes {
-        checked: released.fresh,
-        failed: known.failed + released.failed,
-        left: known.left + released.left,
+        checked: released.fresh + crawled.checked,
+        failed: known.failed + released.failed + crawled.failed,
+        left: known.left + released.left + crawled.left,
         wait: known.wait.max(released.wait),
         unknown,
+    }
+}
+
+/// Looks for announcements and end of life notices on the official sites of the `fresh` findings.
+fn crawl(
+    findings: &mut [Finding],
+    fresh: &[usize],
+    known: &BTreeMap<NpmName, Sources>,
+    cache: &Cache,
+    now: &impl Fn() -> u64,
+    fetch: &impl Fetch,
+) -> Notes {
+    // a website's limit is its own: it must not move the next check
+    fn unlimited<T>(result: Result<T, net::Error>) -> Result<T, net::Error> {
+        result.map_err(|error| match error {
+            net::Error::RateLimited(_) => net::Error::Unavailable,
+            error => error,
+        })
+    }
+    let selected: Vec<_> = fresh
+        .iter()
+        .filter(|&&at| {
+            let finding = &findings[at];
+            let major = finding
+                .update
+                .as_ref()
+                .is_some_and(|update| update.change == Change::Major);
+            finding.notes.is_none() || major
+        })
+        .filter_map(|&at| Some((at, known.get(&findings[at].name)?)))
+        .collect();
+
+    let homes = selected
+        .iter()
+        .filter(|(_, sources)| sources.feed.is_none())
+        .filter_map(|(_, sources)| sources.site.clone())
+        .collect();
+    let ask = |url: &String, _: Option<&Site>| unlimited(fetch.site(url));
+    let sites = gather(cache, "sites", homes, SOURCES_TTL, now, ask);
+    let urls_of = |sources: &Sources| -> Vec<String> {
+        if let Some(feed) = &sources.feed {
+            return vec![feed.clone()];
+        }
+        let site = sources.site.as_ref().and_then(|url| sites.got.get(url));
+        site.map_or_else(Vec::new, |site| {
+            site.feed.iter().chain(&site.pages).cloned().collect()
+        })
+    };
+    let urls = selected
+        .iter()
+        .flat_map(|(_, sources)| urls_of(sources))
+        .collect();
+    let ask = |url: &String, old: Option<&Page>| unlimited(fetch.page(url, old));
+    let read = gather(cache, "pages", urls, TTL, now, ask);
+
+    for (at, sources) in selected {
+        let finding = &mut findings[at];
+        let names = pages::names(finding.name.as_str(), sources.repo.as_deref(), sources.mono);
+        let urls = urls_of(sources);
+        let items = || {
+            urls.iter()
+                .filter_map(|url| Some((url, read.got.get(url)?)))
+                .flat_map(|(url, page)| page.items.iter().map(move |item| (url, item)))
+        };
+        if finding.notes.is_none()
+            && let Some(update) = &finding.update
+        {
+            finding.notes = items()
+                .find(|(url, item)| pages::announces(url, item, &names, sources.mono, update))
+                .map(|(_, item)| (item.url.clone(), item.date.clone()));
+        }
+        finding.notice = items()
+            .find(|(_, item)| pages::ends(item, &names, finding.installed.major))
+            .map(|(_, item)| item.url.clone());
+        if finding.notice.is_some() {
+            finding.urgency = finding.urgency.min(Urgency::Mid); // render sorts again
+        }
+    }
+
+    Notes {
+        checked: read.fresh,
+        failed: sites.failed + read.failed,
+        left: sites.left + read.left,
+        wait: 0,
+        unknown: 0,
     }
 }
 

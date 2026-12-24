@@ -20,6 +20,8 @@ For maintainers implementing network code. All facts checked live on 2026-12-22,
 
 Applies to HTML and feed crawling, not to documented API hosts. Never run robots logic on API hosts (`registry.npmjs.org/robots.txt` is package metadata).
 
+A crawled page or feed is cut at 512 KiB. At most 1 feed and 2 pages are read per package.
+
 | Case | Rule |
 |---|---|
 | 4xx | May crawl |

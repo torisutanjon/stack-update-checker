@@ -1,7 +1,8 @@
+use stack_check_scan::pages::{self, Page};
 use stack_check_scan::privacy::NpmName;
 use stack_check_scan::registry::{self, FetchError, Packument};
 use stack_check_scan::releases::{self, Releases};
-use stack_check_scan::sources::{self, Sources};
+use stack_check_scan::sources::{self, Site, Sources};
 use stack_check_scan::{net, scan};
 use std::io::{IsTerminal, Write, stderr, stdout};
 use std::process::ExitCode;
@@ -50,6 +51,16 @@ impl scan::Fetch for Network {
     fn releases(&self, repo: &str, old: Option<&Releases>) -> Result<Releases, net::Error> {
         let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
         releases::releases(client, repo, old)
+    }
+
+    fn site(&self, url: &str) -> Result<Site, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        sources::site(client, url)
+    }
+
+    fn page(&self, url: &str, old: Option<&Page>) -> Result<Page, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        pages::read(client, url, old)
     }
 }
 

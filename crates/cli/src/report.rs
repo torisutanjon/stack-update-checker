@@ -23,6 +23,7 @@ pub struct Finding {
     pub in_range: Option<Version>, // only when it differs from update
     pub deprecated: bool,
     pub notes: Option<(String /*url*/, Option<String> /*date*/)>, // release of `update`
+    pub notice: Option<String>, // end of life of the installed major: URL only
 }
 
 impl Finding {
@@ -47,6 +48,7 @@ impl Finding {
             in_range,
             deprecated,
             notes: None,
+            notice: None,
         })
     }
 
@@ -78,13 +80,16 @@ impl Finding {
         if self.deprecated {
             line += " | installed version deprecated";
         }
-        let Some((url, date)) = &self.notes else {
-            return line + &format!(" | https://www.npmjs.com/package/{name}");
-        };
-        if let Some(date) = date {
+        if let Some((_, Some(date))) = &self.notes {
             line += &format!(" | released {date}");
         }
-        line + &format!(" | {url}")
+        if let Some(url) = &self.notice {
+            line += &format!(" | end of life notice: {url}");
+        }
+        match &self.notes {
+            Some((url, _)) => line + &format!(" | {url}"),
+            None => line + &format!(" | https://www.npmjs.com/package/{name}"),
+        }
     }
 }
 

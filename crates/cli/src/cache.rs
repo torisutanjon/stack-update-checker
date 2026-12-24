@@ -14,7 +14,7 @@ use std::time::Duration;
 
 pub const TTL: u64 = 6 * 60 * 60;
 pub const COOLDOWN: u64 = 15 * 60;
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
@@ -390,7 +390,7 @@ mod tests {
         for folder in ["projects", "packages"] {
             let path = record(&cache, folder);
             let good = fs::read_to_string(&path).unwrap();
-            let old = good.replacen("\"schema\":3", "\"schema\":1", 1);
+            let old = good.replacen("\"schema\":4", "\"schema\":1", 1);
             assert_ne!(old, good);
             for bad in [old.as_str(), "{"] {
                 fs::write(&path, bad).unwrap();
