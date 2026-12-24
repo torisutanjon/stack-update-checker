@@ -25,7 +25,7 @@ Applies to HTML and feed crawling, not to documented API hosts. Never run robots
 | 4xx | May crawl |
 | 5xx or unreachable | Full disallow |
 | Redirects beyond our budget of 3 | Disallow. RFC 9309 says follow at least five; 3 is a deliberate deviation |
-| Caching | At most 24 h |
+| Caching | At most 24 h; we keep it for one scan |
 | Parsing | At least 500 KiB |
 | Matching | Longest match wins; UA token is case-insensitive |
 | `Crawl-delay` | Not in the RFC. github.com sets 1 s: honour it |
@@ -62,12 +62,12 @@ First match wins.
 | Scheme and port | HTTPS, port 443. The guard rejects any explicit port other than 443, on every hop; `https_only` supplies the default |
 | Userinfo | Rejected |
 | Addresses | Reject the host if **any** resolved address is non-public |
-| Enforcement | `ureq ~3.6` custom resolver, checked on every redirect hop |
+| Enforcement | `crates/cli/src/net.rs`: ureq `~3.6` custom resolver; redirects are followed by our own loop, so every hop is checked |
 | Proxy | `proxy(None)` explicitly. If a proxy is configured, v1 skips the network and reports coverage |
 
-The registry client uses a fixed HTTPS host with no redirects; the public-address resolver for arbitrary destinations is SUC-010 work.
+API requests may redirect only within the same host. Crawl requests may go to any public host.
 
-Non-public ranges, from `spikes/safe-destination/src/lib.rs`:
+Non-public ranges, from `crates/cli/src/net.rs`:
 
 | Family | Rule |
 |---|---|
@@ -75,13 +75,6 @@ Non-public ranges, from `spikes/safe-destination/src/lib.rs`:
 | IPv6 with embedded IPv4 (`::ffff:0:0/96`, `64:ff9b::/96`) | Judge the low 32 bits by the IPv4 rules |
 | Other IPv6 | Allowed only inside `2000::/3` |
 | IPv6 blocked inside `2000::/3` | `2001::/23`, `2001:db8::/32`, `2002::/16`, `3fff::/20` |
-
-Not proven by the spike (left to the production client):
-
-- TLS is untested: built with `default-features = false`; tests use local HTTP.
-- The production client must not expose the raw `Agent`: per-request config can override `https_only` and `proxy`.
-- `proxy_env_ignored` only proves something when run with `ALL_PROXY` set.
-- The agent builder is only used by tests.
 
 ## E. Probe
 
