@@ -36,6 +36,7 @@ impl Client {
     pub fn new(env: impl IntoIterator<Item = (OsString, OsString)>) -> Option<Self> {
         let proxied = env.into_iter().any(|(key, value)| {
             let proxies = [
+                "proxy",
                 "all_proxy",
                 "https_proxy",
                 "http_proxy",
@@ -279,6 +280,7 @@ mod tests {
     fn proxy_env_disables_client() {
         let env = |key: &str, value: &str| [(OsString::from(key), OsString::from(value))];
         for key in [
+            "proxy",
             "all_proxy",
             "https_proxy",
             "http_proxy",

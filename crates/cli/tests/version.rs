@@ -72,7 +72,9 @@ fn ranges_match_npm() {
             assert_eq!(matched.join(" "), *expected, "{spec:?}");
         }
     }
-    for spec in ["latest", "1,2", ">*", "1.x.3", "xyz", "*.1", "^", ">="] {
+    for spec in [
+        "latest", "1,2", ">*", "1.x.3", "xyz", "*.1", "^", ">=", "< =1.2", "> = 1", "~ > 1",
+    ] {
         assert_eq!(parse_range(spec), None, "{spec:?}");
     }
 }
@@ -140,6 +142,14 @@ fn compatible_prefers_the_latest_tag() {
         run("1.0.0", "^1", &p).compatible,
         update("1.1.0", Change::Minor)
     );
+}
+
+#[test]
+fn compatible_skips_a_deprecated_latest_tag() {
+    let p = packument(Some("1.2.0"), &["1.0.0", "1.1.0"], &["1.2.0"]);
+    let a = run("1.0.0", "^1", &p);
+    assert_eq!(a.latest, update("1.2.0", Change::Minor));
+    assert_eq!(a.compatible, update("1.1.0", Change::Minor));
 }
 
 #[test]

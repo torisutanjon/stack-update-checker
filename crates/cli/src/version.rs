@@ -45,6 +45,7 @@ pub fn assess(
     let compatible = declared.and_then(parse_range).and_then(|reqs| {
         let satisfies = |version: &&Version| reqs.iter().any(|req| req.matches(version));
         latest
+            .filter(|version| packument.versions.get(*version) == Some(&false))
             .filter(satisfies)
             .or_else(|| stable().rfind(satisfies))
     });
@@ -89,7 +90,12 @@ fn comparators(part: &str) -> Option<VersionReq> {
     let mut tokens = Vec::new();
     while let Some(mut token) = words.next() {
         while token.trim_start_matches(OPERATORS).is_empty() {
-            token.push_str(&words.next()?);
+            // npm does not join a split operator: `< =1` is not `<=1`.
+            let next = words.next()?;
+            if next.starts_with(OPERATORS) {
+                return None;
+            }
+            token.push_str(&next);
         }
         let rest = token.trim_start_matches(OPERATORS);
         let op = match &token[..token.len() - rest.len()] {

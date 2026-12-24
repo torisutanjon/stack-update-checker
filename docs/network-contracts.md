@@ -52,6 +52,8 @@ First match wins.
 - Only **public** goes to every provider. Private and unknown are skipped and counted; no names are sent.
 - A `registry.npmjs.org` lockfile URL alone proves nothing: npm reads it as the configured registry.
 - pnpm, Yarn, Bun: unknown until parsers exist.
+- A scoped registry given only on the npm command line (`--@scope:registry=`) is not exported to scripts and cannot be detected.
+- Version comparison does not consider `engines`.
 
 ## D. Safe destinations
 
@@ -62,6 +64,8 @@ First match wins.
 | Addresses | Reject the host if **any** resolved address is non-public |
 | Enforcement | `ureq ~3.6` custom resolver, checked on every redirect hop |
 | Proxy | `proxy(None)` explicitly. If a proxy is configured, v1 skips the network and reports coverage |
+
+The registry client uses a fixed HTTPS host with no redirects; the public-address resolver for arbitrary destinations is SUC-010 work.
 
 Non-public ranges, from `spikes/safe-destination/src/lib.rs`:
 
