@@ -158,7 +158,7 @@ pub enum Error {
 #[derive(Default)]
 struct Host {
     active: u32,
-    next: Option<Instant>,
+    last: Option<Instant>,
     paused: Option<u64>,
 }
 
@@ -167,6 +167,9 @@ enum Step<T> {
     Redirect(u16, String),
 }
 
+/// Err: why robots.txt could not be asked; no page is requested then.
+type RobotsCell = OnceLock<Result<Robots, Error>>;
+
 pub struct Client {
     agent: Agent,
     left: AtomicU32,
@@ -174,7 +177,7 @@ pub struct Client {
     wait: Duration, // WAIT; tests shorten it
     hosts: Mutex<HashMap<String, Host>>,
     freed: Condvar,
-    robots: Mutex<HashMap<String, Arc<OnceLock<Robots>>>>,
+    robots: Mutex<HashMap<String, Arc<RobotsCell>>>,
 }
 
 impl Client {
@@ -254,7 +257,8 @@ impl Client {
         for _ in 0..=MAX_REDIRECTS {
             let delay = if check_robots {
                 let cell = self.rules(&uri);
-                let rules = cell.get_or_init(Robots::closed);
+                let rules = cell.get_or_init(|| Ok(Robots::closed()));
+                let rules = rules.as_ref().map_err(Error::clone)?;
                 let path = uri.path_and_query().map_or("/", |path| path.as_str());
                 if !rules.allows(path) {
                     return Err(Error::Disallowed);
@@ -401,7 +405,11 @@ impl Client {
             if let Some(secs) = state.paused {
                 return Err(Error::RateLimited(secs));
             }
-            let next = state.next.filter(|&next| next > now);
+            let next = state
+                .last
+                .filter(|_| !delay.is_zero())
+                .map(|last| last + delay)
+                .filter(|&next| next > now);
             let slots = if delay.is_zero() { PER_HOST } else { 1 };
             if state.active < slots && next.is_none() {
                 self.left
@@ -410,9 +418,7 @@ impl Client {
                     })
                     .map_err(|_| Error::Budget)?;
                 state.active += 1;
-                if !delay.is_zero() {
-                    state.next = Some(now + delay);
-                }
+                state.last = Some(now);
                 return Ok(Permit {
                     client: self,
                     host: host.to_owned(),
@@ -424,7 +430,7 @@ impl Client {
     }
 
     /// The cell for the origin of `uri`, filled on first use.
-    fn rules(&self, uri: &Uri) -> Arc<OnceLock<Robots>> {
+    fn rules(&self, uri: &Uri) -> Arc<RobotsCell> {
         let origin = format!(
             "{}://{}",
             uri.scheme_str().unwrap_or_default(),
@@ -457,11 +463,13 @@ impl Client {
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             });
             match reply {
-                Ok(reply) => reply
+                Ok(reply) => Ok(reply
                     .value
-                    .map_or_else(Robots::closed, |text| Robots::parse(&text)),
-                Err(Error::Status(400..=499)) => Robots::open(),
-                Err(_) => Robots::closed(),
+                    .map_or_else(Robots::closed, |text| Robots::parse(&text))),
+                Err(Error::Status(400..=499)) => Ok(Robots::open()),
+                Err(error @ (Error::Budget | Error::RateLimited(_) | Error::Blocked)) => Err(error),
+                // 5xx and transport failures look alike (Unavailable): both closed
+                Err(_) => Ok(Robots::closed()),
             }
         });
         cell
@@ -513,6 +521,8 @@ fn join(base: &Uri, location: &str) -> Option<Uri> {
         format!("{scheme}:{location}")
     } else if location.starts_with('/') {
         format!("{scheme}://{authority}{location}")
+    } else if location.starts_with('?') {
+        format!("{scheme}://{authority}{}{location}", base.path())
     } else if start.contains(':') {
         location.to_owned()
     } else {
@@ -779,7 +789,7 @@ mod tests {
         assert_eq!(count(&hits), 0);
     }
 
-    // the refused hop fails its robots.txt first, which reads as "disallowed"
+    // the refused hop fails on its robots.txt
     #[test]
     fn redirect_to_private_rejected() {
         let (b, b_hits) = server(|_, _| ok());
@@ -787,7 +797,7 @@ mod tests {
         let inner = fake(&[("a.test", vec![vec![a]]), ("b.test", vec![vec![b]])]).0;
         let client = guarded(inner, &[a], false);
         let result = get(&client, "http://a.test/", Access::Crawl);
-        assert_eq!(result.unwrap_err(), Error::Disallowed);
+        assert_eq!(result.unwrap_err(), Error::Blocked);
         assert_eq!(count(&a_hits), 2);
         assert_eq!(count(&b_hits), 0);
     }
@@ -826,7 +836,7 @@ mod tests {
         let (a, a_hits) = site(no_robots(), |_| redirect("http://b.test:8443/"));
         let client = client(&[("a.test", a), ("b.test", b)]);
         let result = get(&client, "http://a.test/", Access::Crawl);
-        assert_eq!(result.unwrap_err(), Error::Disallowed);
+        assert_eq!(result.unwrap_err(), Error::Blocked);
         assert_eq!(count(&a_hits), 2);
         assert_eq!(count(&b_hits), 0);
     }
@@ -1033,6 +1043,7 @@ mod tests {
             ("//b.test/x", "http://b.test/x"),
             ("/x?u=http://c", "http://a.test/x?u=http://c"),
             ("x", "http://a.test/d/x"),
+            ("?page=2", "http://a.test/d/e?page=2"),
         ] {
             assert_eq!(join(&base, location).unwrap(), expected, "{location}");
         }
@@ -1198,18 +1209,35 @@ mod tests {
         for (robots, expected) in [
             (no_robots(), Ok(())),
             (response("500 Oops", "", ""), Err(Error::Disallowed)),
-            (redirect("http://private.test/"), Err(Error::Disallowed)),
+            (redirect("http://private.test/"), Err(Error::Blocked)),
+            (
+                response("429 Too Many Requests", "Retry-After: 7\r\n", ""),
+                Err(Error::RateLimited(7)),
+            ),
         ] {
-            let (a, _) = site(robots, |_| ok());
+            let (a, hits) = site(robots, |_| ok());
             let hosts = [
                 ("a.test", vec![vec![a]]),
                 ("private.test", vec![vec![private]]),
             ];
             let client = guarded(fake(&hosts).0, &[a], false);
             let result = get(&client, "http://a.test/", Access::Crawl);
+            let pages = hits.lock().unwrap();
+            let pages = pages.iter().filter(|r| r.starts_with("GET / ")).count();
+            assert_eq!(pages, usize::from(expected.is_ok()), "{expected:?}");
             assert_eq!(result.map(drop), expected);
         }
         assert_eq!(count(&private_hits), 0);
+    }
+
+    #[test]
+    fn robots_budget_is_reported() {
+        let (a, hits) = server(|_, _| ok());
+        let client = client(&[("a.test", a)]);
+        client.left.store(0, Ordering::SeqCst);
+        let result = get(&client, "http://a.test/", Access::Crawl);
+        assert_eq!(result.unwrap_err(), Error::Budget);
+        assert_eq!(count(&hits), 0);
     }
 
     #[test]
@@ -1226,8 +1254,11 @@ mod tests {
         let robots = response("200 OK", "", "User-agent: *\nCrawl-delay: 0.3\n");
         let (a, _) = site(robots, |_| ok());
         let client = client(&[("a.test", a)]);
+        // the first page waits out the delay after robots.txt
+        let start = Instant::now();
         get(&client, "http://a.test/", Access::Crawl).unwrap();
-        // measured from before the first request: its permit is taken after this
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        // measured from before the previous request: its permit is taken after this
         let start = Instant::now();
         get(&client, "http://a.test/", Access::Crawl).unwrap();
         get(&client, "http://a.test/", Access::Crawl).unwrap();
