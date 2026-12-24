@@ -8,7 +8,7 @@ use crate::net;
 use crate::npm::{self, Dependency, Inventory, Kind, Origin};
 use crate::osv::{Advisory, Found};
 use crate::pages::{self, Page};
-use crate::privacy::{NpmName, Privacy, PublicName, Registries};
+use crate::privacy::{self, NpmName, Privacy, PublicName, Registries};
 use crate::registry::{FetchError, Packument};
 use crate::releases::{self, Releases};
 use crate::report::{Finding, Report, Urgency, count, describe};
@@ -28,6 +28,7 @@ use std::thread;
 const NO_CACHE: &str = "[stack-check] No usable cache directory; scan skipped.\n";
 const UNREADABLE: &str = "[stack-check] package.json could not be read; nothing was checked.\n";
 const BUSY: &str = "[stack-check] Another check is running.\n";
+const NEEDS_NPM: &str = "[stack-check] Run this through npm: npm exec -- stack-check check\n";
 const NEVER: &str = "No check has run yet.\n";
 const SOURCES_TTL: u64 = 7 * 24 * 60 * 60;
 const GITHUB: &str = "api.github.com";
@@ -85,11 +86,16 @@ pub fn run(
         return Ok(String::new());
     }
     let color = color && config.colors;
+    let cwd = dir;
     let (dir, mut cache) = open(dir, env)?;
     let dir = dir.as_path();
     (cache.ttl, cache.workers, cache.force) = (config.ttl, config.workers, force);
     // before discover: a change made during the scan must not look fresh
-    let registries = Registries::load(dir, env.iter().cloned(), config.npm_registry);
+    let registries = Registries::load(dir, env.iter().cloned(), config.npm_registry).member(cwd);
+    // such a scan could name nothing, and would replace a report that did
+    if !auto && !privacy::from_npm(env) && npm::npm_locked(dir) {
+        return Err(NEEDS_NPM.to_owned());
+    }
     let fingerprint = cache::fingerprint(dir, &registries);
     let discover = || npm::discover(dir).map_err(|_| UNREADABLE.to_owned());
     if mode == Mode::Security {
@@ -114,8 +120,10 @@ pub fn run(
         Start::Busy => return Err(BUSY.to_owned()),
         Start::Cooldown(seconds) => {
             let minutes = seconds.div_ceil(60);
+            let saved = cache.saved().filter(|_| !auto);
+            let saved = saved.map(|(_, text)| text).unwrap_or_default();
             return Ok(format!(
-                "[stack-check] Last check was incomplete. Next try in {minutes}m.\n"
+                "{saved}[stack-check] Last check was incomplete. Next try in {minutes}m.\n"
             ));
         }
         Start::Unavailable => return Err(NO_CACHE.to_owned()),
@@ -151,8 +159,9 @@ pub fn sources(
     env: &[(OsString, OsString)],
     config: &Config,
 ) -> Result<String, String> {
+    let cwd = dir;
     let (dir, cache) = open(dir, env)?;
-    let registries = Registries::load(&dir, env.iter().cloned(), config.npm_registry);
+    let registries = Registries::load(&dir, env.iter().cloned(), config.npm_registry).member(cwd);
     let inventory = npm::discover(&dir).map_err(|_| UNREADABLE.to_owned())?;
     let (mut names, mut others) = (BTreeSet::new(), BTreeSet::new());
     for dep in inventory.dependencies.iter().filter(|dep| dep.direct) {
@@ -453,6 +462,18 @@ fn check(
         gaps.push(format!("{} {noun} without details", survey.details));
     }
     gaps.extend(survey.kev_gap.map(str::to_owned));
+    for (on, scope) in [
+        (config.direct || security_only, "direct dependency updates"),
+        (
+            config.dev || security_only,
+            "development dependency updates",
+        ),
+        (config.transitive, "transitive advisories"),
+    ] {
+        if !on {
+            gaps.push(format!("{scope} off by settings"));
+        }
+    }
     if config.invalid > 0 {
         gaps.push(count(config.invalid, "invalid setting") + " ignored");
     }

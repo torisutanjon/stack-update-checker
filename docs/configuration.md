@@ -4,7 +4,7 @@ All settings are optional and live under `stackUpdateChecker` in the project's `
 
 | key | default | limit |
 | --- | --- | --- |
-| `enabled` | `true` | `false` turns the automatic check off; manual commands still run |
+| `enabled` | `true` | `false` turns the automatic check off; manual commands still run. It counts in the workspace member and in the workspace root: run `enable` where it was set |
 | `cacheHours` | `6` | whole number, 1 to 24 |
 | `minimumUrgency` | `"low"` | `"low"`, `"mid"` or `"high"` |
 | `npmRegistry` | `false` | see below |
@@ -33,7 +33,7 @@ pnpm, Yarn Berry and similar lockfiles do not name the host a package came from.
 | status | meaning |
 | --- | --- |
 | 0 | done, with or without findings |
-| 1 | could not run: no cache directory, unreadable `package.json`, another check running, or no checker for this platform |
+| 1 | could not run: no cache directory, unreadable `package.json`, another check running, `check` or `security` on an npm lockfile outside npm (run `npm exec -- stack-check check`), or no checker for this platform |
 | 2 | wrong usage |
 
 The automatic check never changes the exit status of your app.

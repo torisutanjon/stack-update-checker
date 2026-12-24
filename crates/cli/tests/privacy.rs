@@ -373,3 +373,78 @@ fn only_package_manager_variables_count() {
         assert_eq!(fetched(&registries), Privacy::Unknown, "{key}");
     }
 }
+
+/// Whether a registry named in `file` is noticed: a download from an unnamed host then stays unknown.
+fn noticed(test_name: &str, file: &str, extra: impl Fn(&Path) -> Env) -> bool {
+    let dir = project(test_name, &[(file, CORP)]);
+    let registries = Registries::load(&dir.join("p"), extra(&dir), false);
+    registries.classify(&dep("a", Origin::Fetched)) == Privacy::Unknown
+}
+
+fn home_at(dir: &Path) -> (OsString, OsString) {
+    var(
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+        dir.join("home"),
+    )
+}
+
+#[test]
+fn pnpm_config_directories_are_read() {
+    for name in ["rc", "config.yaml", "auth.ini"] {
+        let own = |dir: &Path| vec![var("PNPM_CONFIG_HOME", dir.join("pnpm-home"))];
+        assert!(
+            noticed("pnpm-own", &format!("pnpm-home/{name}"), own),
+            "{name}"
+        );
+        let xdg = |dir: &Path| vec![var("XDG_CONFIG_HOME", dir.join("xdg"))];
+        assert!(
+            noticed("pnpm-xdg", &format!("xdg/pnpm/{name}"), xdg),
+            "{name}"
+        );
+        for folder in ["home/.config/pnpm", "home/Library/Preferences/pnpm"] {
+            let home = |dir: &Path| vec![home_at(dir)];
+            assert!(
+                noticed("pnpm-os", &format!("{folder}/{name}"), home),
+                "{folder}/{name}"
+            );
+        }
+        let local = |dir: &Path| vec![var("LOCALAPPDATA", dir.join("local"))];
+        assert!(
+            noticed("pnpm-windows", &format!("local/pnpm/config/{name}"), local),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn npm_global_config_is_read() {
+    let prefix = |dir: &Path| vec![var("PREFIX", dir.join("usr"))];
+    assert!(noticed("global-prefix", "usr/etc/npmrc", prefix));
+    let node = |dir: &Path| vec![var("npm_node_execpath", dir.join("node/bin/node"))];
+    assert!(noticed("global-node", "node/etc/npmrc", node));
+    let windows = |dir: &Path| vec![var("npm_node_execpath", dir.join("nodejs/node.exe"))];
+    assert!(noticed("global-node-windows", "nodejs/etc/npmrc", windows));
+    let appdata = |dir: &Path| vec![var("APPDATA", dir.join("roaming"))];
+    assert!(noticed("global-appdata", "roaming/npm/etc/npmrc", appdata));
+}
+
+#[test]
+fn renamed_yarn_config_is_read() {
+    let named = |dir: &Path| vec![var("YARN_RC_FILENAME", ".team.yml"), home_at(dir)];
+    assert!(noticed("yarn-name-above", ".team.yml", named));
+    assert!(noticed("yarn-name-home", "home/.team.yml", named));
+}
+
+#[test]
+fn a_workspace_member_config_only_adds_refusals() {
+    for file in [".npmrc", ".yarnrc.yml"] {
+        let dir = project("member", &[(&format!("p/m/{file}"), CORP)]);
+        let root = Registries::load(&dir.join("p"), [], false);
+        assert_ne!(root.classify(&dep("a", Origin::Fetched)), Privacy::Unknown);
+        let member = root.member(&dir.join("p/m"));
+        assert_eq!(
+            member.classify(&dep("a", Origin::Fetched)),
+            Privacy::Unknown
+        );
+    }
+}

@@ -2116,3 +2116,101 @@ fn security_does_not_mark_the_project_checked() {
     assert_eq!(status(&fixture), NONE);
     assert!(!launch(&fixture).0.is_empty());
 }
+
+#[test]
+fn a_member_config_counts_from_its_folder() {
+    // pnpm names no host, so npmRegistry decides, unless a config names another registry
+    let lock = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0\n  m: {}\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\nsnapshots:\n  a@1.0.0: {}\n";
+    for (test_name, npmrc, fetched) in [
+        ("member-plain", "", vec!["a"]),
+        (
+            "member-config",
+            "registry=https://npm.corp.example/\n",
+            vec![],
+        ),
+    ] {
+        let mut fixture = fixture(test_name, &[]);
+        fixture.config.npm_registry = true;
+        let root = fixture.project.clone();
+        fs::remove_file(root.join("package-lock.json")).unwrap();
+        fs::remove_file(root.join("node_modules/.package-lock.json")).unwrap();
+        let manifest = r#"{"workspaces":["m"],"dependencies":{"a":"^1.0.0"}}"#;
+        fs::write(root.join("package.json"), manifest).unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), lock).unwrap();
+        fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - m\n").unwrap();
+        fs::create_dir_all(root.join("m")).unwrap();
+        fs::write(root.join("m/package.json"), "{}").unwrap();
+        fs::write(root.join("m/.npmrc"), npmrc).unwrap();
+        fixture.project = root.join("m");
+        // the npm prefix stays the root
+        let (output, names) = launch(&fixture);
+        assert_eq!(names, fetched, "{test_name}: {output}");
+    }
+}
+
+#[test]
+fn check_during_cooldown_prints_the_saved_report_first() {
+    let fixture = fixture("cooldown-check", &["a"]);
+    let (saved, _) = launch_with(&fixture, |_, _| Err(FetchError::Proxied));
+    let line = "[stack-check] Last check was incomplete. Next try in 15m.\n";
+    let check = |mode| {
+        launch_mode(
+            &fixture,
+            mode,
+            &CLEAN,
+            &|_, _| newer(),
+            &|_| Ok(Sources::default()),
+            &|_| Ok(Releases::default()),
+            &|_| Ok(Site::default()),
+            &|_| Ok(Page::default()),
+        )
+        .0
+    };
+    assert_eq!(check(Mode::Check { force: false }), Ok(saved + line));
+    assert_eq!(check(Mode::Auto), Ok(line.to_owned()));
+}
+
+#[test]
+fn a_manual_scan_of_an_npm_lockfile_needs_npm() {
+    let mut fixture = fixture("needs-npm", &["a"]);
+    let (saved, _) = launch(&fixture);
+    fixture.env.retain(|(key, _)| key != "npm_execpath");
+    for mode in [Mode::Check { force: true }, Mode::Security] {
+        let (result, calls, asked) = launch_mode(
+            &fixture,
+            mode,
+            &CLEAN,
+            &|_, _| newer(),
+            &|_| Ok(Sources::default()),
+            &|_| Ok(Releases::default()),
+            &|_| Ok(Site::default()),
+            &|_| Ok(Page::default()),
+        );
+        assert_eq!(
+            result,
+            Err("[stack-check] Run this through npm: npm exec -- stack-check check\n".to_owned())
+        );
+        assert_eq!(calls, Calls::default());
+        assert_eq!(asked.sent, Vec::<String>::new());
+    }
+    let status = scan::status(&fixture.project, &fixture.env, START).unwrap();
+    assert!(status.starts_with(&saved), "{status}");
+}
+
+#[test]
+fn a_scope_turned_off_is_a_gap() {
+    let mut fixture = fixture("config-gaps", &["a"]);
+    (
+        fixture.config.direct,
+        fixture.config.dev,
+        fixture.config.transitive,
+    ) = (false, false, false);
+    let (output, _) = scan_newer(&fixture, &CLEAN);
+    for gap in [
+        "direct dependency updates off by settings",
+        "development dependency updates off by settings",
+        "transitive advisories off by settings",
+    ] {
+        has(&output, gap);
+    }
+}

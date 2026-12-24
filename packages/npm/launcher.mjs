@@ -123,17 +123,20 @@ export function scriptShell(env = process.env) {
   return 'sh';
 }
 
-// every transitive child of pid; [] when ps cannot tell (or on win32)
-function descendants(pid) {
+// every transitive child of pid; [] when ps cannot tell (or on win32).
+// ownGroup: only those in this process's group, the ones a terminal's Ctrl+C reached
+function descendants(pid, ownGroup = false) {
   if (process.platform === 'win32') return [];
   try {
-    const rows = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' })
+    const rows = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8' })
       .trim()
       .split('\n')
       .map((line) => line.trim().split(/\s+/).map(Number));
     const found = [pid];
     for (const parent of found) for (const [child, ppid] of rows) if (ppid === parent) found.push(child);
-    return found.slice(1);
+    if (!ownGroup) return found.slice(1);
+    const groups = new Map(rows.map(([id, , group]) => [id, group]));
+    return found.slice(1).filter((id) => groups.get(id) === groups.get(process.pid));
   } catch {
     return [];
   }
@@ -200,7 +203,7 @@ export function run(dir, script, args, stopWaitMs = STOP_WAIT_MS) {
       signalled = true;
       // Ctrl+C already reached the whole terminal group; only note who has to finish
       const direct = signal !== 'SIGINT' || !process.stdin.isTTY;
-      for (const pid of direct ? signalTree(app, signal, seen) : descendants(app.pid)) seen.add(pid);
+      for (const pid of direct ? signalTree(app, signal, seen) : descendants(app.pid, true)) seen.add(pid);
     },
   ]);
   for (const [signal, forward] of forwards) process.on(signal, forward);

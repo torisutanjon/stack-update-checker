@@ -13,6 +13,7 @@ const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
 const spawned = new Set();
 
 const APP = `
+import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 const { APP_MODE = '', APP_AWAIT_CHECKER, APP_DELAY, FOO } = process.env;
@@ -24,6 +25,11 @@ if (APP_MODE === 'wait') {
   setTimeout(() => {}, 30000);
 }
 if (APP_MODE === 'count') {
+  if (process.env.APP_DAEMON) {
+    const daemon = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' });
+    daemon.unref();
+    writeFileSync('daemon.pid', String(daemon.pid));
+  }
   process.on('SIGINT', () => { appendFileSync('app.ints', 'x'); setTimeout(() => process.exit(0), 500); });
   writeFileSync('app.ready', '');
   setTimeout(() => {}, 10000);
@@ -299,6 +305,25 @@ test('9b Ctrl+C from a terminal reaches the app exactly once', async (t) => {
   term.stdin.end();
   assert.equal(read(dir, 'app.ints'), 'x');
   await gone(app);
+});
+
+test('9c Ctrl+C from a terminal does not wait for a detached daemon', async (t) => {
+  if (spawnSync('script', ['--version']).status !== 0) return t.skip('no util-linux script');
+  const dir = ready('true && node app.mjs');
+  const term = spawn('script', ['-qec', `trap : INT; node ${VENDORED} run dev`, '/dev/null'], {
+    cwd: dir,
+    env: env({ APP_MODE: 'count', APP_DAEMON: '1', SHELL: '/bin/sh' }),
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  spawned.add(term.pid);
+  const done = new Promise((resolve) => term.on('exit', () => resolve('done')));
+  assert.ok(await until(() => existsSync(join(dir, 'app.ready'))), 'app never ready');
+  const daemon = await pidOf(dir, 'daemon.pid');
+  term.stdin.write('\x03');
+  assert.equal(await Promise.race([done, sleep(5000, 'still waiting', { ref: false })]), 'done');
+  term.stdin.end();
+  assert.ok(alive(daemon), 'the daemon was meant to outlive the launcher');
+  process.kill(daemon, 'SIGKILL');
 });
 
 test('10 SIGINT to the process group leaves nothing', async () => {

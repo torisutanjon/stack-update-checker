@@ -4,7 +4,7 @@ use crate::npm::{self, Dependency, Origin, ReadError};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const NPMJS: &str = "https://registry.npmjs.org";
 
@@ -79,6 +79,14 @@ impl Registries {
         }
     }
 
+    /// Adds the workspace member's own config: it can only refuse more.
+    pub fn member(mut self, cwd: &Path) -> Self {
+        self.other |= [".npmrc", ".yarnrc.yml"]
+            .iter()
+            .any(|file| file_names_other(&cwd.join(file)));
+        self
+    }
+
     /// Effective config in a stable order, for the cache fingerprint.
     pub(crate) fn key(&self) -> String {
         let npm = self.npm.as_ref();
@@ -121,10 +129,12 @@ fn names_other_registry(dir: &Path, env: &[(OsString, OsString)]) -> bool {
             && !public_registry(&value.to_string_lossy())
     });
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let home = env
-        .iter()
-        .find(|(key, value)| key == home && !value.is_empty())
-        .map(|(_, value)| Path::new(value));
+    let var = |name: &str| {
+        env.iter()
+            .find(|(key, value)| key == name && !value.is_empty())
+            .map(|(_, value)| Path::new(value))
+    };
+    let home = var(home);
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
     let project = dir
         .ancestors()
@@ -143,22 +153,66 @@ fn names_other_registry(dir: &Path, env: &[(OsString, OsString)]) -> bool {
             _ => None,
         }
     });
+    let renamed = var("YARN_RC_FILENAME").into_iter().flat_map(|name| {
+        let folders = dir.ancestors().chain(home);
+        folders.map(move |folder| folder.join(name))
+    });
+    // every system's locations are tried everywhere: a stray file only refuses more
+    let pnpm = [
+        var("PNPM_CONFIG_HOME").map(Path::to_owned),
+        var("XDG_CONFIG_HOME").map(|path| path.join("pnpm")),
+        home.map(|path| path.join(".config/pnpm")),
+        home.map(|path| path.join("Library/Preferences/pnpm")),
+        var("LOCALAPPDATA").map(|path| path.join("pnpm/config")),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|folder| ["rc", "config.yaml", "auth.ini"].map(|file| folder.join(file)));
+    let node = var("npm_node_execpath").and_then(Path::parent);
+    let global = [
+        "/etc/npmrc",
+        "/usr/etc/npmrc",
+        "/usr/local/etc/npmrc",
+        "/opt/homebrew/etc/npmrc",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .chain(
+        [
+            var("PREFIX").map(|path| path.join("etc/npmrc")),
+            var("APPDATA").map(|path| path.join("npm/etc/npmrc")),
+            // bin/node on Unix, node.exe on Windows
+            node.and_then(Path::parent)
+                .map(|path| path.join("etc/npmrc")),
+            node.map(|path| path.join("etc/npmrc")),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     in_env
         || project
             .chain(user)
             .chain(named)
-            .any(|file| match npm::read(&file) {
-                Err(ReadError::Missing) => false,
-                Err(_) => true,
-                Ok(bytes) => std::str::from_utf8(&bytes).map_or(true, |text| {
-                    text.split(['\r', '\n']).map(str::trim).any(|line| {
-                        let lower = line.to_ascii_lowercase();
-                        !line.starts_with(['#', ';'])
-                            && (lower.contains("registr") || lower.contains("scope"))
-                            && !public_registry(&lower)
-                    })
-                }),
+            .chain(renamed)
+            .chain(pnpm)
+            .chain(global)
+            .any(|file| file_names_other(&file))
+}
+
+/// Unreadable counts as naming one.
+fn file_names_other(file: &Path) -> bool {
+    match npm::read(file) {
+        Err(ReadError::Missing) => false,
+        Err(_) => true,
+        Ok(bytes) => std::str::from_utf8(&bytes).map_or(true, |text| {
+            text.split(['\r', '\n']).map(str::trim).any(|line| {
+                let lower = line.to_ascii_lowercase();
+                !line.starts_with(['#', ';'])
+                    && (lower.contains("registr") || lower.contains("scope"))
+                    && !public_registry(&lower)
             })
+        }),
+    }
 }
 
 /// Holds a URL, and every host it names is exactly npmjs or its Yarn mirror.
@@ -175,6 +229,21 @@ fn public_registry(text: &str) -> bool {
             !authority.contains('@')
                 && ["registry.npmjs.org", "registry.yarnpkg.com"].contains(&host)
         })
+}
+
+/// Whether `env` has what npm sets for the programs it runs; without it no npm name is public.
+pub(crate) fn from_npm(env: &[(OsString, OsString)]) -> bool {
+    [
+        "npm_config_userconfig",
+        "npm_config_globalconfig",
+        "npm_config_local_prefix",
+        "npm_execpath",
+    ]
+    .iter()
+    .all(|name| {
+        env.iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+    })
 }
 
 fn is_registry(key: &str) -> bool {

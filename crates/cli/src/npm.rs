@@ -217,6 +217,18 @@ fn lockfile(dir: &Path, manifest: &Manifest) -> Option<&'static str> {
         .map(|(_, file)| *file)
 }
 
+/// Whether npm's own lockfile is the one that would be read.
+pub(crate) fn npm_locked(dir: &Path) -> bool {
+    read(&dir.join("package.json"))
+        .and_then(|bytes| parse::<Manifest>(&bytes))
+        .is_ok_and(|manifest| {
+            matches!(
+                lockfile(dir, &manifest),
+                Some("npm-shrinkwrap.json" | "package-lock.json")
+            )
+        })
+}
+
 /// The inventory of one lockfile, and whether its format leaves workspaces out.
 fn read_lock(dir: &Path, file: &str, declared: &Declared) -> Result<(Locked, bool), Gap> {
     let bytes = read(&dir.join(file)).map_err(Gap::LockfileUnusable)?;
