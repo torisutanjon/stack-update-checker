@@ -1,9 +1,19 @@
 //! What OSV hits mean for one installed version, and which versions could fix it.
 
-use crate::osv::Advisory;
+use crate::cache::Cache;
+use crate::net;
+use crate::npm::{Inventory, Kind, Origin};
+use crate::osv::{Advisory, CHUNK, Found};
+use crate::privacy::{NpmName, Privacy, PublicName, Registries};
 use crate::registry::Packument;
+use crate::scan::{Fetch, gather};
 use semver::Version;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const PROOFS: usize = 50; // scoped names asked about per scan
+const PROOF_TTL: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advice {
@@ -126,6 +136,252 @@ pub fn candidates(
 
 pub fn breaking(from: &Version, to: &Version) -> bool {
     from.major != to.major || (from.major == 0 && from.minor != to.minor)
+}
+
+/// An installed package version that advisories apply to, or may apply to.
+pub(crate) struct Package {
+    pub(crate) public: PublicName,
+    pub(crate) hits: Vec<(String, Option<Advisory>)>,
+    pub(crate) places: Vec<String>,
+    pub(crate) dev: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Survey {
+    pub(crate) flagged: BTreeMap<(NpmName, Version), Package>,
+    pub(crate) checked: usize,
+    pub(crate) unsent: usize,
+    pub(crate) failed: usize,
+    pub(crate) left: usize,
+    pub(crate) stale: usize,
+    pub(crate) details: usize, // advisories without a record
+    pub(crate) wait: u64,
+}
+
+struct Installed {
+    places: Vec<String>,
+    dev: bool,
+    direct: bool,
+}
+
+/// Asks OSV about every installed version whose name may leave the machine.
+pub(crate) fn survey(
+    inventory: &Inventory,
+    registries: &Registries,
+    cache: &Cache,
+    now: &impl Fn() -> u64,
+    fetch: &impl Fetch,
+) -> Survey {
+    let mut out = Survey::default();
+
+    let mut installed: BTreeMap<(NpmName, Version), Installed> = BTreeMap::new();
+    for dep in &inventory.dependencies {
+        if dep.version.is_none()
+            && dep.origin != Origin::Elsewhere
+            && matches!(dep.kind, Kind::Peer | Kind::Optional)
+        {
+            continue;
+        }
+        let version = dep.version.as_deref().and_then(|v| Version::parse(v).ok());
+        let (Some(version), Privacy::Npm(name)) = (version, registries.classify(dep)) else {
+            out.unsent += 1;
+            continue;
+        };
+        let entry = installed.entry((name, version)).or_insert(Installed {
+            places: Vec::new(),
+            dev: true,
+            direct: false,
+        });
+        entry.places.extend(dep.location.clone());
+        entry.dev &= dep.kind == Kind::Dev;
+        entry.direct |= dep.direct;
+    }
+    // direct first: they get the budget
+    let mut installed: Vec<_> = installed.into_iter().collect();
+    installed.sort_by_key(|(_, entry)| !entry.direct);
+
+    // a packument is proof enough: it was fetched without credentials
+    let unproven: Vec<NpmName> = installed
+        .iter()
+        .map(|((name, _), _)| name)
+        .filter(|name| name.as_str().starts_with('@') && cache.packument(name).is_none())
+        .cloned()
+        .collect();
+    let asked = AtomicUsize::new(0);
+    let unasked = Mutex::new(BTreeSet::new());
+    let ask = |name: &NpmName, _: Option<&bool>| {
+        let answer = if asked.fetch_add(1, Ordering::Relaxed) < PROOFS {
+            fetch.public(name)
+        } else {
+            Err(net::Error::Budget)
+        };
+        if matches!(answer, Err(net::Error::Budget | net::Error::RateLimited(_))) {
+            unasked.lock().unwrap().insert(name.clone());
+        }
+        answer
+    };
+    let proofs = gather(cache, "public", unproven.clone(), PROOF_TTL, now, ask);
+    out.wait = proofs.wait;
+    let unasked = unasked.into_inner().unwrap();
+    let unproven: BTreeSet<NpmName> = unproven.into_iter().collect();
+
+    let mut packages = Vec::new();
+    for ((name, version), entry) in installed {
+        let seen = match proofs.got.get(&name) {
+            Some(&seen) => seen,
+            None if unproven.contains(&name) => {
+                if unasked.contains(&name) {
+                    out.left += 1;
+                } else {
+                    out.failed += 1;
+                }
+                continue;
+            }
+            None => true, // unscoped, or its packument is cached
+        };
+        match name.public(seen) {
+            Some(public) => packages.push((name, version, public, entry)),
+            None => out.unsent += 1,
+        }
+    }
+
+    let mut keys = Vec::new(); // per package, "id@modified"
+    for chunk in packages.chunks(CHUNK) {
+        let query: Vec<_> = chunk
+            .iter()
+            .map(|(_, version, public, _)| (public.clone(), version.clone()))
+            .collect();
+        let answer = affecting(fetch, &query);
+        if let Err(net::Error::RateLimited(seconds)) = answer {
+            out.wait = out.wait.max(seconds);
+        }
+        for (at, (name, version, ..)) in chunk.iter().enumerate() {
+            let (mut hits, whole) = match &answer {
+                Ok(found) => (found[at].hits.clone(), found[at].whole),
+                Err(_) => (Vec::new(), false),
+            };
+            match &answer {
+                _ if whole => out.checked += 1,
+                Err(net::Error::Budget | net::Error::RateLimited(_)) => out.left += 1,
+                _ => out.failed += 1,
+            }
+            let key = format!("{}@{version}", name.as_str());
+            let stored = cache.get::<Vec<String>>("hits", &key);
+            if whole {
+                // an old record is overwritten, so a cleared hit stays cleared
+                if !hits.is_empty() || stored.is_some() {
+                    let _ = cache.put("hits", &key, &hits, now());
+                }
+            } else if let Some((_, old)) = stored
+                && !old.is_empty()
+            {
+                out.stale += 1;
+                let new: BTreeSet<String> = hits.iter().map(|hit| id(hit).to_owned()).collect();
+                hits.extend(old.into_iter().filter(|hit| !new.contains(id(hit))));
+            }
+            keys.push(hits);
+        }
+    }
+
+    let ask = |key: &String, _: Option<&Advisory>| fetch.advisory(id(key));
+    let wanted = keys.iter().flatten().cloned().collect();
+    let records = gather(cache, "advisories", wanted, u64::MAX, now, ask);
+    out.details = records.failed + records.left;
+    out.wait = out.wait.max(records.wait);
+
+    for ((name, version, public, entry), keys) in packages.into_iter().zip(keys) {
+        let hits: Vec<_> = keys
+            .iter()
+            .map(|key| (id(key).to_owned(), records.got.get(key).cloned()))
+            .collect();
+        if !group(name.as_str(), &version, &hits).is_empty() {
+            let package = Package {
+                public,
+                hits,
+                places: entry.places,
+                dev: entry.dev,
+            };
+            out.flagged.insert((name, version), package);
+        }
+    }
+    out
+}
+
+/// The advisory id of a hit "id@modified".
+fn id(hit: &str) -> &str {
+    hit.split_once('@').map_or(hit, |(id, _)| id)
+}
+
+/// One answer per package, or an error.
+fn affecting(
+    fetch: &impl Fetch,
+    packages: &[(PublicName, Version)],
+) -> Result<Vec<Found>, net::Error> {
+    let found = fetch.affecting(packages)?;
+    if found.len() == packages.len() {
+        Ok(found)
+    } else {
+        Err(net::Error::Invalid)
+    }
+}
+
+/// The advisories and the fix of every flagged package. A fix is checked with OSV again.
+pub(crate) fn resolve<'a>(
+    survey: &Survey,
+    packument: impl Fn(&NpmName) -> Option<&'a Packument>,
+    fetch: &impl Fetch,
+) -> BTreeMap<(NpmName, Version), Security> {
+    let picked: Vec<_> = survey
+        .flagged
+        .iter()
+        .map(|(key, package)| {
+            let (name, installed) = key;
+            let picks = candidates(name.as_str(), installed, packument(name), &package.hits);
+            (key, package, picks)
+        })
+        .collect();
+    let queries: Vec<_> = picked
+        .iter()
+        .flat_map(|(_, package, picks)| {
+            let versions = picks.iter().flatten();
+            versions.map(|version| (package.public.clone(), version.clone()))
+        })
+        .collect();
+    let mut answers = queries
+        .chunks(CHUNK)
+        .flat_map(|chunk| match affecting(fetch, chunk) {
+            Ok(found) => found.into_iter().map(Some).collect(),
+            Err(_) => vec![None; chunk.len()],
+        });
+
+    let mut out = BTreeMap::new();
+    for (key, package, picks) in picked {
+        let (name, installed) = key;
+        let fix = match picks {
+            Err(fix) => fix,
+            Ok(mut versions) => {
+                let checked: Vec<_> = answers.by_ref().take(versions.len()).collect();
+                let clean = checked.iter().position(|answer| {
+                    let found = answer.as_ref();
+                    found.is_some_and(|found| found.whole && found.hits.is_empty())
+                });
+                let version = versions.swap_remove(clean.unwrap_or(0));
+                Fix::Version {
+                    breaking: breaking(installed, &version),
+                    verified: clean.is_some(),
+                    version,
+                }
+            }
+        };
+        let security = Security {
+            advice: group(name.as_str(), installed, &package.hits),
+            fix,
+            places: package.places.clone(),
+            dev: package.dev,
+        };
+        out.insert(key.clone(), security);
+    }
+    out
 }
 
 #[cfg(test)]

@@ -16,6 +16,13 @@ For maintainers implementing network code. All facts checked live on 2026-12-22,
 | OSV `POST api.osv.dev/v1/querybatch`, `GET /v1/vulns/{id}` | Batch returns only `id` + `modified`, in input order | 1001 queries: 400. Pages above 1000 results per query or 3000 per batch via `next_page_token`. Docs state no rate limit. 32 MiB response cap on HTTP/1.1 | None: cache details by `id` + `modified` | GHSA data CC-BY 4.0; malicious-packages Apache 2.0 | [API](https://google.github.io/osv.dev/api/), [querybatch](https://google.github.io/osv.dev/post-v1-querybatch/), [data](https://google.github.io/osv.dev/data/) |
 | CISA KEV JSON feed | 2.0 MB (218 KB gzip), 1861 entries; mirror `cisagov/kev-data` | - | `If-None-Match` gave 200; `If-Modified-Since` gave 304 | CC0; no CISA/DHS logo | [catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) |
 
+Observed:
+
+- OSV batch: a package without advisories is answered with `{}`.
+- OSV `modified` differs in precision between the batch and the detail reply: compare neither with the other.
+- OSV `severity[].score` is a CVSS vector, not a number; the label is in `database_specific.severity`.
+- npm `dist-tags` without credentials: a public scoped name gives 200, a nonexistent scoped name 401.
+
 ## B. robots.txt ([RFC 9309](https://www.rfc-editor.org/rfc/rfc9309))
 
 Applies to HTML and feed crawling, not to documented API hosts. Never run robots logic on API hosts (`registry.npmjs.org/robots.txt` is package metadata).
@@ -44,13 +51,14 @@ First match wins.
 | 3 | Resolved host is another registry | private |
 | 4 | `resolved` missing, `inBundle`, unreadable config, `${VAR}` in registry, or tarball name mismatch | unknown |
 | 5 | Unscoped; resolved and configured on npmjs | public |
-| 6 | Scoped; same conditions | npm-only: ask npm only. 200 without auth: public. 401/403/404: private |
+| 6 | Scoped; same conditions | npm-only until npm shows the name without credentials (scoped-name proof, below) |
 
 - Effective registry: CLI/env `npm_config_*`, then project, user, global `.npmrc`, then npm's builtin `npmrc`. An unreadable layer gives unknown.
 - If `scope` is set, npm uses that scope's registry for unscoped names: treat as unknown.
 - Config paths come from the variables npm sets for scripts. Outside `npm run` or `npm exec` everything is unknown.
 - Keep only `registry` and `@scope:registry` keys. Discard other lines at parse time; never log them.
 - Aliases use the real name.
+- Scoped-name proof: a packument already fetched, or `GET /-/package/{name}/dist-tags` without credentials. 200 with at least one tag: public. 401/404: private. Anything else (403 too) is no answer: nothing is sent, and it is asked again. At most 50 names are asked per scan; an answer is kept 30 days.
 - Only **public** goes to every provider. Private and unknown are skipped and counted; no names are sent.
 - A `registry.npmjs.org` lockfile URL alone proves nothing: npm reads it as the configured registry.
 - pnpm, Yarn, Bun: unknown until parsers exist.

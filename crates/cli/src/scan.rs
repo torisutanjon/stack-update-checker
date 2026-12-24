@@ -3,11 +3,13 @@
 use crate::cache::{self, COOLDOWN, Cache, Start, TTL};
 use crate::net;
 use crate::npm::{self, Dependency, Inventory, Kind, Origin};
+use crate::osv::{Advisory, Found};
 use crate::pages::{self, Page};
-use crate::privacy::{NpmName, Privacy, Registries};
+use crate::privacy::{NpmName, Privacy, PublicName, Registries};
 use crate::registry::{FetchError, Packument};
 use crate::releases::{self, Releases};
 use crate::report::{Finding, Report, Urgency, count, describe};
+use crate::security;
 use crate::sources::{self, Site, Sources};
 use crate::version::{Change, assess};
 use semver::Version;
@@ -32,6 +34,10 @@ pub trait Fetch: Sync {
     fn releases(&self, repo: &str, old: Option<&Releases>) -> Result<Releases, net::Error>;
     fn site(&self, url: &str) -> Result<Site, net::Error>;
     fn page(&self, url: &str, old: Option<&Page>) -> Result<Page, net::Error>;
+    /// Does npm show `name` without credentials?
+    fn public(&self, name: &NpmName) -> Result<bool, net::Error>;
+    fn affecting(&self, packages: &[(PublicName, Version)]) -> Result<Vec<Found>, net::Error>;
+    fn advisory(&self, id: &str) -> Result<Advisory, net::Error>;
 }
 
 /// Text to print; empty means stay silent.
@@ -73,6 +79,8 @@ fn check(
     now: &impl Fn() -> u64,
     fetch: &impl Fetch,
 ) -> Report {
+    // first: advisories matter most when the request budget runs out
+    let survey = security::survey(inventory, registries, cache, now, fetch);
     let mut findings = Vec::new();
     let mut fresh = Vec::new(); // findings from current registry data, by index
     let mut checked = 0;
@@ -103,7 +111,13 @@ fn check(
             .entry(name.clone())
             .or_insert_with(|| cache.packument(name));
     }
-    let due: Vec<_> = records
+    // a fix for a flagged transitive dependency needs its versions too
+    for (name, _) in survey.flagged.keys() {
+        records
+            .entry(name.clone())
+            .or_insert_with(|| cache.packument(name));
+    }
+    let mut due: Vec<_> = records
         .iter()
         .filter(|(_, record)| {
             !record
@@ -112,6 +126,7 @@ fn check(
         })
         .map(|(name, record)| (name, record.as_ref().map(|(_, packument)| packument)))
         .collect();
+    due.sort_by_key(|(name, _)| !survey.flagged.keys().any(|(flagged, _)| flagged == *name));
     let mut fetched = BTreeMap::new();
     let packument = |name: &NpmName, old: Option<&Packument>| fetch.packument(name, old);
     fetch_all(&due, &packument, |name, _, result| {
@@ -163,6 +178,24 @@ fn check(
         }
     }
 
+    let packument = |name: &NpmName| match fetched.get(name) {
+        Some(Ok(packument)) => Some(packument),
+        _ => records.get(name)?.as_ref().map(|(_, packument)| packument),
+    };
+    // after the loop above: pushing keeps the `fresh` indexes valid
+    for ((name, installed), security) in security::resolve(&survey, packument, fetch) {
+        let mut matched = false;
+        for finding in &mut findings {
+            if finding.name == name && finding.installed == installed {
+                finding.secure(security.clone());
+                matched = true;
+            }
+        }
+        if !matched {
+            findings.push(Finding::advised(name, installed, security));
+        }
+    }
+
     let notes = annotate(&mut findings, fresh, cache, now, fetch);
 
     for (n, noun, rest) in [
@@ -175,10 +208,33 @@ fn check(
         (notes.failed, "source", " could not be read"),
         (notes.left, "source", " left for the next check"),
         (notes.unknown, "package", " without a known release source"),
+        (
+            survey.unsent,
+            "package",
+            " not checked for advisories (private, unknown origin or no version)",
+        ),
+        (
+            survey.failed,
+            "package",
+            " could not be checked for advisories",
+        ),
+        (survey.left, "package", " left for the next advisory check"),
     ] {
         if n > 0 {
             gaps.push(count(n, noun) + rest);
         }
+    }
+    if survey.stale > 0 {
+        let packages = count(survey.stale, "package");
+        gaps.push(format!("advisories of {packages} from an earlier check"));
+    }
+    if survey.details > 0 {
+        let noun = if survey.details == 1 {
+            "advisory"
+        } else {
+            "advisories"
+        };
+        gaps.push(format!("{} {noun} without details", survey.details));
     }
     if proxied {
         gaps.push("proxy configured, network skipped".to_owned());
@@ -186,11 +242,16 @@ fn check(
     Report {
         findings,
         checked,
-        advised: 0,
+        advised: survey.checked,
         sources: notes.checked,
         gaps,
         // a source that failed is asked again on the usual schedule
-        retry: (failed > 0 || notes.left > 0).then(|| wait.max(notes.wait).clamp(COOLDOWN, TTL)),
+        retry: (failed > 0
+            || notes.left > 0
+            || survey.failed > 0
+            || survey.left > 0
+            || survey.details > 0)
+            .then(|| wait.max(notes.wait).max(survey.wait).clamp(COOLDOWN, TTL)),
     }
 }
 
@@ -379,16 +440,16 @@ fn crawl(
     }
 }
 
-struct Gathered<K, T> {
-    got: BTreeMap<K, T>,
-    fresh: usize,
-    failed: usize,
-    left: usize,
-    wait: u64,
+pub(crate) struct Gathered<K, T> {
+    pub(crate) got: BTreeMap<K, T>,
+    pub(crate) fresh: usize,
+    pub(crate) failed: usize,
+    pub(crate) left: usize,
+    pub(crate) wait: u64,
 }
 
 /// One cached value per key. A failure keeps the old value; with none, it cools down.
-fn gather<K, T>(
+pub(crate) fn gather<K, T>(
     cache: &Cache,
     folder: &str,
     keys: Vec<K>,

@@ -1,5 +1,7 @@
+use semver::Version;
+use stack_check_scan::osv::{self, Advisory, Found};
 use stack_check_scan::pages::{self, Page};
-use stack_check_scan::privacy::NpmName;
+use stack_check_scan::privacy::{NpmName, PublicName};
 use stack_check_scan::registry::{self, FetchError, Packument};
 use stack_check_scan::releases::{self, Releases};
 use stack_check_scan::sources::{self, Site, Sources};
@@ -61,6 +63,21 @@ impl scan::Fetch for Network {
     fn page(&self, url: &str, old: Option<&Page>) -> Result<Page, net::Error> {
         let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
         pages::read(client, url, old)
+    }
+
+    fn public(&self, name: &NpmName) -> Result<bool, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        registry::public(client, name)
+    }
+
+    fn affecting(&self, packages: &[(PublicName, Version)]) -> Result<Vec<Found>, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        osv::affecting(client, packages)
+    }
+
+    fn advisory(&self, id: &str) -> Result<Advisory, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        osv::advisory(client, id)
     }
 }
 

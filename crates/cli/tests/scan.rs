@@ -1,8 +1,9 @@
 use semver::Version;
 use stack_check_scan::cache::{COOLDOWN, TTL};
 use stack_check_scan::net;
+use stack_check_scan::osv::{Advisory, Affected, Found, Op, Range};
 use stack_check_scan::pages::{Item, Page};
-use stack_check_scan::privacy::NpmName;
+use stack_check_scan::privacy::{NpmName, PublicName};
 use stack_check_scan::registry::{FetchError, Packument};
 use stack_check_scan::releases::{Release, Releases};
 use stack_check_scan::scan::{Fetch, run};
@@ -11,6 +12,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
 
 const START: u64 = 1_000_000;
@@ -115,7 +117,41 @@ struct Calls {
     pages: Vec<String>,
 }
 
+type PublicAnswer<'a> = &'a (dyn Fn(&str) -> Result<bool, net::Error> + Sync);
+/// Gets "name@version" per package.
+type AffectingAnswer<'a> = &'a (dyn Fn(&[String]) -> Result<Vec<Found>, net::Error> + Sync);
+type AdvisoryAnswer<'a> = &'a (dyn Fn(&str) -> Result<Advisory, net::Error> + Sync);
+
+struct Osv<'a> {
+    public: PublicAnswer<'a>,
+    affecting: AffectingAnswer<'a>,
+    advisory: AdvisoryAnswer<'a>,
+}
+
+/// What reached the advisory fetches, sorted. Apart from Calls: OSV is asked on every scan.
+#[derive(Debug, Default)]
+struct Asked {
+    public: Vec<String>,
+    sent: Vec<String>,
+    advisories: Vec<String>,
+}
+
+const CLEAN: Osv = Osv {
+    public: &|_| Ok(true),
+    affecting: &|sent| Ok(sent.iter().map(|_| found_hits(&[])).collect()),
+    advisory: &|_| Err(net::Error::Unavailable),
+};
+
+fn found_hits(ids: &[&str]) -> Found {
+    Found {
+        hits: ids.iter().map(|id| format!("{id}@2026")).collect(),
+        whole: true,
+    }
+}
+
 struct Fake<'a> {
+    osv: &'a Osv<'a>,
+    asked: &'a Mutex<Asked>,
     packument: PackumentAnswer<'a>,
     sources: SourcesAnswer<'a>,
     releases: ReleasesAnswer<'a>,
@@ -151,6 +187,26 @@ impl Fetch for Fake<'_> {
         self.calls.lock().unwrap().pages.push(url.to_owned());
         (self.page)(url)
     }
+
+    fn public(&self, name: &NpmName) -> Result<bool, net::Error> {
+        let name = name.as_str();
+        self.asked.lock().unwrap().public.push(name.to_owned());
+        (self.osv.public)(name)
+    }
+
+    fn affecting(&self, packages: &[(PublicName, Version)]) -> Result<Vec<Found>, net::Error> {
+        let sent: Vec<_> = packages
+            .iter()
+            .map(|(name, version)| format!("{}@{version}", name.as_str()))
+            .collect();
+        self.asked.lock().unwrap().sent.extend(sent.clone());
+        (self.osv.affecting)(&sent)
+    }
+
+    fn advisory(&self, id: &str) -> Result<Advisory, net::Error> {
+        self.asked.lock().unwrap().advisories.push(id.to_owned());
+        (self.osv.advisory)(id)
+    }
 }
 
 fn launch_all(
@@ -173,7 +229,10 @@ fn launch_crawl(
     page: PageAnswer,
 ) -> (String, Calls) {
     let calls = Mutex::new(Calls::default());
+    let asked = Mutex::new(Asked::default());
     let fake = Fake {
+        osv: &CLEAN,
+        asked: &asked,
         packument,
         sources,
         releases,
@@ -476,7 +535,10 @@ fn touch(fixture: &Fixture, names: &[&str]) {
         .iter()
         .map(|name| (*name, Some(tarball(name))))
         .collect();
-    write(fixture, &entries, &["touched"]);
+    write(fixture, &entries, &[]);
+    let lockfile = fixture.project.join("package-lock.json");
+    let changed = fs::read_to_string(&lockfile).unwrap() + "\n";
+    fs::write(lockfile, changed).unwrap();
 }
 
 #[test]
@@ -850,4 +912,295 @@ fn spent_budget_on_a_website_comes_back_soon() {
         "{output}"
     );
     assert!(output.contains("Next check: 15m"), "{output}");
+}
+
+/// A launch with the given advisory answers: the output and what was asked about advisories.
+fn launch_osv(fixture: &Fixture, osv: &Osv, packument: PackumentAnswer) -> (String, Asked) {
+    let calls = Mutex::new(Calls::default());
+    let asked = Mutex::new(Asked::default());
+    let fake = Fake {
+        osv,
+        asked: &asked,
+        packument,
+        sources: &|_| Ok(Sources::default()),
+        releases: &|_| Ok(Releases::default()),
+        site: &|_| Ok(Site::default()),
+        page: &|_| Ok(Page::default()),
+        calls: &calls,
+    };
+    let clock = || fixture.clock.get();
+    let output = run(&fixture.project, &fixture.env, false, clock, fake);
+    let mut asked = asked.into_inner().unwrap();
+    asked.public.sort();
+    asked.sent.sort();
+    asked.advisories.sort();
+    (output, asked)
+}
+
+/// GHSA-1 is reported for the listed "name@version".
+fn reporting(
+    listed: &'static [&'static str],
+) -> impl Fn(&[String]) -> Result<Vec<Found>, net::Error> + Sync {
+    move |sent: &[String]| {
+        Ok(sent
+            .iter()
+            .map(|key| match listed.contains(&key.as_str()) {
+                true => found_hits(&["GHSA-1"]),
+                false => found_hits(&[]),
+            })
+            .collect())
+    }
+}
+
+/// Every version of `a` and `deep` below 2.0.0 is affected.
+fn detail(id: &str) -> Result<Advisory, net::Error> {
+    let affected = Affected {
+        any: vec![Range {
+            all: vec![(Op::Lt, Version::new(2, 0, 0))],
+            doubt: Vec::new(),
+        }],
+        unclear: false,
+    };
+    Ok(Advisory {
+        id: id.to_owned(),
+        aliases: Vec::new(),
+        withdrawn: false,
+        packages: ["a", "deep"]
+            .map(|name| (name.to_owned(), affected.clone()))
+            .into(),
+    })
+}
+
+fn down(_: &[String]) -> Result<Vec<Found>, net::Error> {
+    Err(net::Error::Unavailable)
+}
+
+fn has(output: &str, text: &str) {
+    assert!(output.contains(text), "{text:?}: {output}");
+}
+
+const ADVISORY: &str = "Advisory: GHSA-1 | https://github.com/advisories/GHSA-1";
+
+fn scan_newer(fixture: &Fixture, osv: &Osv) -> (String, Asked) {
+    launch_osv(fixture, osv, &|_, _| newer())
+}
+
+#[test]
+fn transitive_advisory_is_reported_with_its_place() {
+    let fixture = fixture("osv-transitive", &[]);
+    write(&fixture, &[("a", Some(tarball("a")))], &["deep"]);
+    let osv = Osv {
+        affecting: &reporting(&["deep@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    let (output, asked) = scan_newer(&fixture, &osv);
+    has(
+        &output,
+        &format!(
+            "\nHIGH  deep 1.0.0 | https://www.npmjs.com/package/deep\n      {ADVISORY}\n      \
+             Patched: 2.0.0 | breaking upgrade\n      Installed at: node_modules/deep\n"
+        ),
+    );
+    has(&output, "2 package versions checked for known advisories");
+    assert_eq!(asked.sent, ["a@1.0.0", "deep@1.0.0", "deep@2.0.0"]);
+    assert_eq!(asked.advisories, ["GHSA-1"]);
+}
+
+#[test]
+fn private_and_unproven_scoped_names_never_reach_osv() {
+    let fixture = fixture("osv-private", &[]);
+    let mut entries = vec![
+        ("secret-corp", Some("https://npm.corp.example/x.tgz".into())),
+        ("secret-local", None),
+    ];
+    for name in ["@s/closed", "@s/down", "@s/open", "plain"] {
+        entries.push((name, Some(tarball(name))));
+    }
+    write(&fixture, &entries, &[]);
+    let osv = Osv {
+        public: &|name| match name {
+            "@s/closed" => Ok(false),
+            "@s/down" => Err(net::Error::Status(403)),
+            _ => Ok(true),
+        },
+        ..CLEAN
+    };
+    let (output, asked) = scan_newer(&fixture, &osv);
+    assert_eq!(asked.public, ["@s/closed", "@s/down", "@s/open"]);
+    assert_eq!(asked.sent, ["@s/open@1.0.0", "plain@1.0.0"]);
+    has(
+        &output,
+        "3 packages not checked for advisories (private, unknown origin or no version)",
+    );
+    has(&output, "1 package could not be checked for advisories");
+    has(&output, "Next check: 15m");
+}
+
+#[test]
+fn scoped_proof_is_asked_once() {
+    for (name, public) in [("osv-proof-yes", true), ("osv-proof-no", false)] {
+        let fixture = fixture(name, &[]);
+        write(&fixture, &[], &["@s/deep"]);
+        let answer = move |_: &str| Ok(public);
+        let osv = Osv {
+            public: &answer,
+            ..CLEAN
+        };
+        assert_eq!(scan_newer(&fixture, &osv).1.public, ["@s/deep"]);
+        write(&fixture, &[], &["@s/deep", "touched"]);
+        let (_, asked) = scan_newer(&fixture, &osv);
+        assert!(asked.public.is_empty());
+        assert_eq!(asked.sent.contains(&"@s/deep@1.0.0".to_owned()), public);
+    }
+}
+
+#[test]
+fn proofs_are_capped_and_resume() {
+    let names: Vec<_> = (0..60).map(|i| format!("@s/n{i:02}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let fixture = fixture("osv-cap", &[]);
+    write(&fixture, &[], &names);
+    let (output, asked) = scan_newer(&fixture, &CLEAN);
+    assert_eq!((asked.public.len(), asked.sent.len()), (50, 50));
+    has(&output, "10 packages left for the next advisory check");
+    has(&output, "Next check: 15m");
+    advance(&fixture, COOLDOWN);
+    let (output, asked) = scan_newer(&fixture, &CLEAN);
+    assert_eq!((asked.public.len(), asked.sent.len()), (10, 60));
+    has(&output, "60 package versions checked for known advisories");
+    has(&output, "Next check: 6h");
+}
+
+#[test]
+fn osv_failure_is_a_gap_and_retries() {
+    let fixture = fixture("osv-down", &["a"]);
+    let osv = Osv {
+        affecting: &down,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, "1 package could not be checked for advisories");
+    has(&output, "0 package versions checked for known advisories");
+    has(&output, "Next check: 15m");
+    advance(&fixture, COOLDOWN);
+    let (output, _) = scan_newer(&fixture, &CLEAN);
+    assert!(
+        !output.contains("advisories of") && !output.contains("could not"),
+        "{output}"
+    );
+}
+
+#[test]
+fn osv_failure_keeps_known_hits() {
+    let fixture = fixture("osv-keep", &["a"]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    scan_newer(&fixture, &osv);
+    advance(&fixture, TTL);
+    let osv = Osv {
+        affecting: &down,
+        ..CLEAN
+    };
+    let (output, asked) = scan_newer(&fixture, &osv);
+    has(&output, ADVISORY);
+    has(
+        &output,
+        "Patched: 2.0.0 | breaking upgrade | may have other advisories",
+    );
+    has(&output, "advisories of 1 package from an earlier check");
+    assert!(asked.advisories.is_empty());
+}
+
+#[test]
+fn cleared_hit_does_not_come_back() {
+    let fixture = fixture("osv-cleared", &["a"]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    has(&scan_newer(&fixture, &osv).0, ADVISORY);
+    advance(&fixture, TTL);
+    assert!(!scan_newer(&fixture, &CLEAN).0.contains("GHSA-1"));
+    advance(&fixture, TTL);
+    let osv = Osv {
+        affecting: &down,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    assert!(
+        !output.contains("GHSA-1") && !output.contains("earlier"),
+        "{output}"
+    );
+}
+
+#[test]
+fn missing_details_still_reported() {
+    let fixture = fixture("osv-details", &["a"]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, ADVISORY);
+    has(&output, "Patched version unknown | see the advisory");
+    has(&output, "1 advisory without details");
+    has(&output, "Next check: 15m");
+}
+
+#[test]
+fn patched_version_is_rechecked() {
+    let fixture = fixture("osv-recheck", &["a"]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0", "a@2.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    let (output, asked) = scan_newer(&fixture, &osv);
+    has(
+        &output,
+        "Patched: 2.0.0 | breaking upgrade | may have other advisories",
+    );
+    assert_eq!(asked.sent, ["a@1.0.0", "a@2.0.0"]);
+}
+
+#[test]
+fn up_to_date_direct_package_with_advisory_is_reported() {
+    let fixture = fixture("osv-current", &["a"]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    let (output, _) = launch_osv(&fixture, &osv, &|_, _| latest("1.0.0", false));
+    has(&output, "[stack-check] 1 actionable finding\n");
+    has(
+        &output,
+        "\nHIGH  a 1.0.0 | https://www.npmjs.com/package/a\n",
+    );
+    has(&output, "No patched version published | see the advisory");
+}
+
+#[test]
+fn security_runs_before_packuments() {
+    let fixture = fixture("osv-first", &["a"]);
+    let asked_osv = AtomicBool::new(false);
+    let affecting = |sent: &[String]| {
+        asked_osv.store(true, Ordering::SeqCst);
+        (CLEAN.affecting)(sent)
+    };
+    let osv = Osv {
+        affecting: &affecting,
+        ..CLEAN
+    };
+    let first = AtomicBool::new(false);
+    launch_osv(&fixture, &osv, &|_, _| {
+        first.store(asked_osv.load(Ordering::SeqCst), Ordering::SeqCst);
+        newer()
+    });
+    assert!(first.load(Ordering::SeqCst));
 }
