@@ -49,6 +49,11 @@ if (process.argv[2] === '--version') {
   console.log('stack-check-scan ' + CHECKER_VERSION);
   process.exit(0);
 }
+if (process.argv.length > 2) {
+  console.log('manual ' + JSON.stringify(process.argv.slice(2)));
+  console.error('manual-err');
+  process.exit(Number(process.env.CHECKER_EXIT ?? 0));
+}
 let bytes = 0;
 writeFileSync('checker.bytes', '0');
 process.stdout.write('checker-out\\n');
@@ -523,4 +528,33 @@ test('28 doctor names what is wrong', () => {
   writeFileSync(join(broken, 'package.json'), '{');
   assert.equal(doctor(broken).length, 1);
   assert.match(failed(broken)[0], /package\.json/);
+});
+
+test('29 manual commands reach the checker and keep its exit status', () => {
+  const dir = project();
+  for (const argv of [['check'], ['check', '--force'], ['status'], ['security'], ['sources'], ['cache', 'clear']]) {
+    const res = cli(dir, argv);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout, `manual ${JSON.stringify(argv)}\n`);
+    assert.equal(res.stderr, 'manual-err\n');
+  }
+  assert.equal(cli(dir, ['check', '--bad'], { env: env({ CHECKER_EXIT: '2' }) }).status, 2);
+  assert.equal(cli(dir, ['status'], { env: env({ CHECKER_EXIT: '1' }) }).status, 1);
+});
+
+test('30 a manual command without the checker says so', () => {
+  const dir = project('node app.mjs', ROOT); // cannot resolve the packages; PATH has a decoy
+  const res = cli(dir, ['status']);
+  assert.equal(res.status, 1);
+  assert.equal(res.stdout, '');
+  assert.equal(res.stderr, `stack-check: checker not installed for ${process.platform}-${process.arch}; run stack-check doctor\n`);
+});
+
+test('31 run -- wraps a command without init', () => {
+  const dir = project();
+  const res = cli(dir, ['run', '--', 'node', 'app.mjs', 'a b', "it's", '$FOO', ';x'], { env: env({ APP_MODE: 'exit:3' }) });
+  assert.equal(res.status, 3, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout).argv, ['a b', "it's", '$FOO', ';x']);
+  assert.match(res.stderr, /checker-out/);
+  assert.equal(cli(dir, ['run', '--']).status, 2);
 });

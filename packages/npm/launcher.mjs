@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -10,6 +10,7 @@ export const NAME = 'stack-update-checker'; // PLACEHOLDER: final name is the ma
 export const VENDORED = '.stack-check/run.mjs';
 export const KEY = 'stackUpdateChecker';
 export const CHECKER = 'stack-check-scan';
+const MANUAL = ['check', 'status', 'security', 'sources', 'cache']; // answered by the checker itself
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 export const STOP_WAIT_MS = 10000;
 
@@ -166,16 +167,19 @@ function signalTree(app, signal, seen) {
   return below;
 }
 
+// script '--': args are the command itself
 export function run(dir, script, args, stopWaitMs = STOP_WAIT_MS) {
   const { pkg } = readPkg(dir);
-  const original = pkg[KEY]?.originalScripts?.[script];
+  const shell = scriptShell();
+  const quote = shell === true ? cmdQuote : shellQuote; // true: cmd.exe
+  const given = script === '--';
+  const original = given ? args.map(quote).join(' ') : pkg[KEY]?.originalScripts?.[script];
   if (typeof original !== 'string') {
     console.error(`stack-check: no stored "${script}" script; run \`stack-check init\``);
     process.exit(1);
   }
-  const shell = scriptShell();
-  const quote = shell === true ? cmdQuote : shellQuote; // true: cmd.exe
-  const app = spawn(original + args.map((a) => ' ' + quote(a)).join(''), { stdio: 'inherit', shell });
+  const rest = given ? [] : args;
+  const app = spawn(original + rest.map((a) => ' ' + quote(a)).join(''), { stdio: 'inherit', shell });
   let checker;
   const binary = checkerPath(dir);
   if (binary && !process.env.CI && process.env.NODE_ENV !== 'production' && pkg[KEY]?.enabled !== false) {
@@ -220,6 +224,19 @@ export function run(dir, script, args, stopWaitMs = STOP_WAIT_MS) {
     console.error(`stack-check: ${error.message}`);
     process.exit(1);
   });
+}
+
+// the exit status is the checker's: 0 done, 1 could not run, 2 usage
+function manual(dir, argv) {
+  const binary = checkerPath(dir);
+  if (!binary) {
+    console.error(`stack-check: checker not installed for ${process.platform}-${process.arch}; run stack-check doctor`);
+    process.exitCode = 1;
+    return;
+  }
+  const { status, error } = spawnSync(binary, argv, { cwd: dir, stdio: 'inherit' });
+  if (error) console.error(`stack-check: ${error.message}`);
+  process.exitCode = status ?? 1;
 }
 
 export function doctor(dir) {
@@ -289,10 +306,12 @@ export function main(argv, dir = process.cwd()) {
     const lines = doctor(dir);
     for (const { ok, text } of lines) console.log(`${ok ? 'ok  ' : 'FAIL'} ${text}`);
     if (lines.some((line) => !line.ok)) process.exitCode = 1;
-  } else if (command === 'run' && script) {
+  } else if (MANUAL.includes(command)) {
+    manual(dir, argv);
+  } else if (command === 'run' && script && (script !== '--' || argv.length > 2)) {
     run(dir, script, argv.slice(2));
   } else {
-    console.error('usage: stack-check init|remove [script] | enable | disable | doctor | run <script> [args...]');
+    console.error('usage: stack-check init|remove [script] | enable | disable | doctor | check [--force] | status | security | sources | cache clear | run <script> [args...] | run -- <command...>');
     process.exitCode = 2;
   }
 }

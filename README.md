@@ -15,6 +15,20 @@ Install it as a dev dependency, then wrap your `dev` script:
 
 `stack-check doctor` checks the installation. `stack-check disable` and `enable` turn the checks off and on.
 
+## Commands
+
+| command | does |
+| --- | --- |
+| `stack-check check` | the full report; the saved one while it is still fresh |
+| `stack-check check --force` | fetches again, within the same budgets and GitHub's limit |
+| `stack-check status` | the last report and its age, offline |
+| `stack-check security` | advisories only; does not count as a check |
+| `stack-check sources` | official sources known for direct dependencies, offline |
+| `stack-check cache clear` | forgets every saved result |
+| `stack-check run -- <command>` | runs a command with the check beside it, without `init` |
+
+Exit status: 0 done (findings included), 1 could not run, 2 wrong usage. Settings are optional: see [docs/configuration.md](docs/configuration.md).
+
 Run `stack-check remove` **before** uninstalling. If you forget, `.stack-check/run.mjs`, the wrapped script and the `stackUpdateChecker` key in `package.json` stay; the script still runs your app, and `node .stack-check/run.mjs remove` restores it. There is no `postinstall` hook.
 
 ## Platforms
