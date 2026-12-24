@@ -337,8 +337,9 @@ mod tests {
             let url = sources.repo.unwrap();
             assert_eq!(repo(&url), Some(url.clone()), "{name}");
             assert_eq!(clean(&url), Some(url), "{name}");
-            if let Some(feed) = sources.feed {
-                assert_eq!(clean(&feed), Some(feed), "{name}");
+            assert!(sources.feed.is_some() || sources.site.is_some(), "{name}");
+            for url in [sources.feed, sources.site].into_iter().flatten() {
+                assert_eq!(clean(&url), Some(url), "{name}");
             }
         }
         assert_eq!(curated(&NpmName::for_test("left-pad")), None);

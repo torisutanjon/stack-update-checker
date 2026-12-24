@@ -263,6 +263,10 @@ impl Client {
                 if !rules.allows(path) {
                     return Err(Error::Disallowed);
                 }
+                // waiting it out would spend the scan
+                if rules.delay >= MAX_SCAN / 2 {
+                    return Err(Error::Disallowed);
+                }
                 rules.delay
             } else {
                 Duration::ZERO
@@ -1271,6 +1275,16 @@ mod tests {
         get(&client, "http://a.test/", Access::Api).unwrap();
         assert_eq!(count(&hits), 1);
         assert!(hits.lock().unwrap()[0].starts_with("GET / "));
+    }
+
+    #[test]
+    fn crawl_delay_of_half_a_scan_disallows() {
+        let robots = response("200 OK", "", "User-agent: *\nCrawl-delay: 30\n");
+        let (a, hits) = site(robots, |_| ok());
+        let client = client(&[("a.test", a)]);
+        let result = get(&client, "http://a.test/", Access::Crawl);
+        assert_eq!(result.unwrap_err(), Error::Disallowed);
+        assert_eq!(count(&hits), 1);
     }
 
     #[test]

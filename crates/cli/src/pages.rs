@@ -270,12 +270,17 @@ pub fn ends(item: &Item, names: &[String], major: u64) -> bool {
                 })
         })
     };
+    // another version must not borrow the phrase
+    let versionish = |word: &str| unprefixed(word).starts_with(|c: char| c.is_ascii_digit());
     after(&item.title, names)
         .into_iter()
         .filter(|&(.., next)| is_major(next))
         .any(|(start, end, _)| {
             // ponytail: any distance after the version; bound it if unrelated phrases match
-            let follows = (end + 1..words.len()).any(|at| {
+            let stop = (end + 1..words.len())
+                .find(|&at| versionish(words[at]) && !is_major(words[at]))
+                .unwrap_or(words.len());
+            let follows = (end + 1..stop).any(|at| {
                 PHRASES.iter().any(|phrase| {
                     words[at..].starts_with(phrase)
                         && !matches!(words.get(at + phrase.len()), Some(&("for" | "of")))
@@ -283,7 +288,12 @@ pub fn ends(item: &Item, names: &[String], major: u64) -> bool {
             });
             let joined = start > 0 && matches!(words[start - 1], "for" | "of");
             let before = &words[..start - usize::from(joined)];
-            follows || PHRASES.iter().any(|phrase| before.ends_with(phrase))
+            follows
+                || PHRASES.iter().any(|phrase| {
+                    before
+                        .strip_suffix(*phrase)
+                        .is_some_and(|head| !head.iter().any(|word| versionish(word)))
+                })
         })
 }
 
@@ -317,7 +327,10 @@ pub fn feed(text: &str, base: &str) -> Vec<Item> {
                         item.url = markup::attr(raw, "href").and_then(|href| resolve(&href));
                     }
                 }
-                open.push(name);
+                // bounded, so the close-tag search is too
+                if open.len() < 256 {
+                    open.push(name);
+                }
             }
             Token::Text(text) if !open.is_empty() => content += &text,
             Token::Text(_) => {}
@@ -593,9 +606,24 @@ mod tests {
             ("Sunsetting Create React App", "react", 18),
             ("Vue 20 end of life", "vue", 2),
             ("End of life for Node 18 in Vue 2", "vue", 2),
+            ("Vue 3.5 out as Vue 2 reaches end of life", "vue", 3),
+            ("Next.js 16: Node 18 no longer supported", "next", 16),
+            ("Vue 2 end of life: Vue 3 is next", "vue", 3),
         ] {
             assert!(!ended(title, name, major), "{title}");
         }
+    }
+
+    #[test]
+    fn unmatched_close_tags_are_linear() {
+        let text = format!(
+            "<rss><item>{}{}",
+            "<a>".repeat(87_000),
+            "</b>".repeat(65_000)
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(feed(&text, "https://a.test/"), []);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

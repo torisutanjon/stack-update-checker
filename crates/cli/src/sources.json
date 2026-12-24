@@ -11,11 +11,11 @@
     "typescript": {"repo": "https://github.com/microsoft/TypeScript", "feed": "https://devblogs.microsoft.com/typescript/feed/"},
     "express": {"repo": "https://github.com/expressjs/express", "feed": "https://expressjs.com/feed.xml"},
     "tailwindcss": {"repo": "https://github.com/tailwindlabs/tailwindcss", "mono": true, "feed": "https://tailwindcss.com/feeds/feed.xml"},
-    "@angular/core": {"repo": "https://github.com/angular/angular", "mono": true},
-    "@nestjs/core": {"repo": "https://github.com/nestjs/nest", "mono": true},
-    "fastify": {"repo": "https://github.com/fastify/fastify"},
-    "prisma": {"repo": "https://github.com/prisma/prisma-cli", "mono": true},
-    "drizzle-orm": {"repo": "https://github.com/drizzle-team/drizzle-orm"},
-    "@supabase/supabase-js": {"repo": "https://github.com/supabase/supabase-js", "mono": true}
+    "@angular/core": {"repo": "https://github.com/angular/angular", "mono": true, "site": "https://angular.dev/"},
+    "@nestjs/core": {"repo": "https://github.com/nestjs/nest", "mono": true, "site": "https://nestjs.com/"},
+    "fastify": {"repo": "https://github.com/fastify/fastify", "site": "https://fastify.dev/"},
+    "prisma": {"repo": "https://github.com/prisma/prisma-cli", "mono": true, "site": "https://www.prisma.io/"},
+    "drizzle-orm": {"repo": "https://github.com/drizzle-team/drizzle-orm", "site": "https://orm.drizzle.team/"},
+    "@supabase/supabase-js": {"repo": "https://github.com/supabase/supabase-js", "mono": true, "site": "https://supabase.com/"}
   }
 }
