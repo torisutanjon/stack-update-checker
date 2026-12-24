@@ -277,12 +277,15 @@ fn launch_fake(
     (output.unwrap_or_else(|error| error), calls, asked)
 }
 
-/// The table as one line per finding: "HIGH a 1.0.0 2.0.0 • issue • issue".
+/// The table as one line per finding: "● HIGH a 1.0.0 2.0.0 • issue • issue".
 fn flat(output: String) -> String {
     let mut text = String::new();
     let mut row: [String; 5] = Default::default();
+    // the banner above the table has the same sides: it stays as printed
+    let mut table = false;
     for line in output.lines() {
-        if let Some(line) = line.strip_prefix('│') {
+        table = line.starts_with('┌') || (table && !line.starts_with("Next check"));
+        if let Some(line) = line.strip_prefix('│').filter(|_| table) {
             for (i, (cell, part)) in row.iter_mut().zip(line.split('│')).enumerate() {
                 // a name is cut anywhere, the rest between words
                 if i > 0 && !cell.is_empty() && !part.trim().is_empty() {
@@ -290,7 +293,7 @@ fn flat(output: String) -> String {
                 }
                 *cell += part.trim();
             }
-        } else if line.starts_with(['┌', '├', '└']) {
+        } else if line.starts_with(['┌', '┝', '╞', '├', '└']) {
             let [name, severity, current, latest, issues] = std::mem::take(&mut row);
             if !name.is_empty() && name != "package" {
                 text += &format!("{severity} {name} {current} {latest} {issues}\n");
@@ -372,10 +375,7 @@ fn advance(fixture: &Fixture, seconds: u64) {
 fn silent_until_the_ttl_passes() {
     let fixture = fixture("ttl", &["a"]);
     let (output, fetched) = launch(&fixture);
-    assert!(
-        output.starts_with("[stack-check] 1 actionable finding\n"),
-        "{output}"
-    );
+    assert!(output.contains("│ 1 actionable finding "), "{output}");
     assert_eq!(fetched, ["a"]);
     assert_eq!(launch(&fixture), (String::new(), vec![]));
     advance(&fixture, TTL);
@@ -645,8 +645,8 @@ fn release_link_for_curated_and_unknown_packages() {
         }
     });
     for line in [
-        "MID a 1.0.0 2.0.0 • major release • release notes https://github.com/o/a/releases/tag/2.0.0\n",
-        "MID drizzle-orm 1.0.0 2.0.0 • major release • released 2025-06-03 https://github.com/drizzle-team/drizzle-orm/releases/tag/v2.0.0\n",
+        "● MID a 1.0.0 2.0.0 • major release • release notes https://github.com/o/a/releases/tag/2.0.0\n",
+        "● MID drizzle-orm 1.0.0 2.0.0 • major release • released 2025-06-03 https://github.com/drizzle-team/drizzle-orm/releases/tag/v2.0.0\n",
         "2 package versions checked on the npm registry | 2 official sources checked | ",
     ] {
         assert!(output.contains(line), "{line}: {output}");
@@ -887,7 +887,7 @@ fn unknown_package_goes_from_homepage_to_an_end_of_life_line() {
     let (output, calls) = launch_site(&fixture, "2.0.0", &|_| feed_site(), &|_| {
         page(&[("a 1.x end of life", "eol", None)])
     });
-    let line = "MID a 1.0.0 2.0.0 • major release • end of life notice: https://a.test/eol\n";
+    let line = "● MID a 1.0.0 2.0.0 • major release • end of life notice: https://a.test/eol\n";
     assert!(output.contains(line), "{output}");
     assert!(output.contains("1 official source checked"), "{output}");
     assert_eq!(
@@ -906,7 +906,7 @@ fn announcement_fills_the_link_before_which_the_notice_stands() {
             ("End of life for a v1", "eol", None),
         ])
     });
-    let line = "MID a 1.0.0 2.0.0 • major release • end of life notice: https://a.test/eol • released 2025-06-03 https://a.test/two\n";
+    let line = "● MID a 1.0.0 2.0.0 • major release • end of life notice: https://a.test/eol • released 2025-06-03 https://a.test/two\n";
     assert!(output.contains(line), "{output}");
 }
 
@@ -916,9 +916,9 @@ fn low_finding_with_a_notice_is_raised_and_sorted_first() {
     let (output, calls) = launch_site(&fixture, "1.0.1", &|_| feed_site(), &|_| {
         page(&[("b 1 is no longer maintained", "eol", None)])
     });
-    let raised = output.find("\nMID b 1.0.0").expect("raised");
+    let raised = output.find("\n● MID b 1.0.0").expect("raised");
     assert!(
-        raised < output.find("\nLOW a 1.0.0").expect("low"),
+        raised < output.find("\n● LOW a 1.0.0").expect("low"),
         "{output}"
     );
     // two packages, one site
@@ -1065,7 +1065,7 @@ fn has(output: &str, text: &str) {
     assert!(output.contains(text), "{text:?}: {output}");
 }
 
-const ADVISORY: &str = "• GHSA-1 high";
+const ADVISORY: &str = "▲ GHSA-1 high";
 
 fn scan_newer(fixture: &Fixture, osv: &Osv) -> (String, Asked) {
     launch_osv(fixture, osv, &|_, _| newer())
@@ -1084,7 +1084,7 @@ fn transitive_advisory_is_reported_with_its_place() {
     has(
         &output,
         &format!(
-            "\nHIGH deep 1.0.0 - {ADVISORY} • fix: 2.0.0 (breaking) • installed at: node_modules/deep\n"
+            "\n● HIGH deep 1.0.0 - {ADVISORY} ✔ fix: 2.0.0 (breaking) • installed at: node_modules/deep\n"
         ),
     );
     has(&output, "2 package versions checked for known advisories");
@@ -1234,7 +1234,7 @@ fn missing_details_still_reported() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    has(&output, "• GHSA-1 severity unknown");
+    has(&output, "· GHSA-1 severity unknown");
     has(&output, "patch unknown");
     has(&output, "1 advisory without details");
     has(&output, "Next check: 15m");
@@ -1262,8 +1262,8 @@ fn up_to_date_direct_package_with_advisory_is_reported() {
         ..CLEAN
     };
     let (output, _) = launch_osv(&fixture, &osv, &|_, _| latest("1.0.0", false));
-    has(&output, "[stack-check] 1 actionable finding\n");
-    has(&output, "\nHIGH a 1.0.0 - ");
+    has(&output, "│ 1 actionable finding ");
+    has(&output, "\n● HIGH a 1.0.0 - ");
     has(&output, "no patched version");
 }
 
@@ -1363,8 +1363,8 @@ fn github_only_advisory_is_added() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&added, &osv);
-    has(&output, "\nHIGH a 1.0.0");
-    has(&output, "• GHSA-2 ");
+    has(&output, "\n● HIGH a 1.0.0");
+    has(&output, "▲ GHSA-2 ");
     has(&output, "fix: 2.0.0");
     assert!(
         !output.contains("GHSA-3") && !output.contains("GHSA-4"),
@@ -1382,7 +1382,7 @@ fn github_only_advisory_is_added() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    has(&output, "• GHSA-5 low unconfirmed");
+    has(&output, "· GHSA-5 low unconfirmed");
     assert!(!output.contains("fix: 2.0.0"), "{output}");
 }
 
@@ -1424,9 +1424,9 @@ fn same_advisory_from_both_sources_is_one() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    assert_eq!(output.matches("• GHSA-").count(), 1, "{output}");
-    has(&output, "• GHSA-1 critical 9.8 • ");
-    has(&output, "\nHIGH a 1.0.0");
+    assert_eq!(output.matches(" GHSA-").count(), 1, "{output}");
+    has(&output, "▲ GHSA-1 critical 9.8 ✔ ");
+    has(&output, "\n● HIGH a 1.0.0");
 }
 
 fn catalog(cves: &[&str]) -> Result<Kev, net::Error> {
@@ -1467,8 +1467,8 @@ fn kev_marks_only_applicable_cves() {
     let (output, asked) = scan_newer(&fixture, &osv);
     assert_eq!(asked.kev, 1);
     assert_eq!(output.matches(EXPLOITED).count(), 1, "{output}");
-    has(&output, &format!("• GHSA-1 low {EXPLOITED}"));
-    has(&output, "\nHIGH a 1.0.0");
+    has(&output, &format!("· GHSA-1 low {EXPLOITED}"));
+    has(&output, "\n● HIGH a 1.0.0");
 }
 
 #[test]
@@ -1626,13 +1626,16 @@ fn exploited_advisory_is_printed_first() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    let first = output.split("• ").find(|part| part.starts_with("GHSA-"));
+    let first = output
+        .split(['▲', '■', '·'])
+        .map(str::trim)
+        .find(|part| part.starts_with("GHSA-"));
     assert!(
         first.is_some_and(|part| part.starts_with("GHSA-6 ")),
         "{output}"
     );
     for n in 1..=6 {
-        has(&output, &format!("• GHSA-{n} "));
+        has(&output, &format!(" GHSA-{n} "));
     }
 }
 
@@ -1672,7 +1675,7 @@ fn fix_among(name: &str, two: (&[&str], bool), three: (&[&str], bool)) -> String
     };
     let (output, _) = launch_osv(&fixture, &osv, &packument);
     let fix = output
-        .split(['•', '\n'])
+        .split(['•', '✔', '✖', '·', '\n'])
         .map(str::trim)
         .find(|part| part.starts_with("fix: ") || part.starts_with("patch"));
     fix.unwrap_or_default().to_owned()
@@ -1852,7 +1855,7 @@ fn ignored_package_is_hidden_and_counted() {
     let mut fixture = fixture("config-ignore", &["a", "b"]);
     fixture.config.ignore = ["a".to_owned()].into();
     let (output, _) = launch(&fixture);
-    has(&output, "1 actionable finding\n");
+    has(&output, "│ 1 actionable finding ");
     has(&output, "b 1.0.0 2.0.0");
     has(&output, "\n1 hidden by settings\n");
     assert!(!output.contains("a 1.0.0"), "{output}");
@@ -2123,7 +2126,7 @@ fn security_does_not_mark_the_project_checked() {
     };
     let (output, calls, _) = manual(&fixture, Mode::Security, &osv);
     let output = output.unwrap();
-    has(&output, "1 actionable finding\n");
+    has(&output, "│ 1 actionable finding ");
     has(&output, ADVISORY);
     assert!(!output.contains("b 1.0.0"), "{output}");
     assert!(!output.contains("Next check"), "{output}");
@@ -2240,10 +2243,7 @@ fn five_thousand_dependencies_finish_bounded() {
     let (output, fetched) = launch(&fixture);
     assert!(start.elapsed() < std::time::Duration::from_secs(60));
     assert_eq!(fetched.len(), 5000);
-    assert!(
-        output.starts_with("[stack-check] 5000 actionable findings\n"),
-        "{output}"
-    );
+    assert!(output.contains("│ 5000 actionable findings "), "{output}");
     // the report is capped, not one line per package
     assert!(output.lines().count() < 100, "{}", output.lines().count());
 }

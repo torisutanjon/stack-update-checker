@@ -15,6 +15,36 @@ const PACKAGE: usize = 32; // widest package column
 const ISSUES: usize = 20; // narrowest issues column: a narrower terminal gets a wider table
 const HEADINGS: [&str; 5] = ["package", "severity", "current", "latest", "issues"];
 
+// SGR parameters: the only escape codes printed
+const BOLD: &str = "1";
+const DIM: &str = "2";
+const RED: &str = "31";
+const GREEN: &str = "32";
+const YELLOW: &str = "33";
+const ALARM: &str = "1;31"; // bold red
+
+/// Words of a bullet, each with its style ("" is none). The first is the marker.
+type Issue = Vec<(String, &'static str)>;
+
+/// `text` in `style`: codes take no columns, so pad around this, never through it.
+fn paint(text: &str, style: &str, color: bool) -> String {
+    if color && !style.is_empty() && !text.is_empty() {
+        format!("\x1b[{style}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn styled(mark: &str, text: &str, style: &'static str) -> Issue {
+    let mut issue = vec![(mark.to_owned(), style)];
+    issue.extend(text.split(' ').map(|word| (word.to_owned(), style)));
+    issue
+}
+
+fn item(text: String) -> Issue {
+    styled("•", &text, "")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Urgency {
     High,
@@ -86,19 +116,11 @@ impl Finding {
         self.security = Some(security);
     }
 
-    fn word(&self) -> (&'static str, u8) {
-        match self.urgency {
-            Urgency::High => ("HIGH", 31),
-            Urgency::Mid => ("MID", 33),
-            Urgency::Low => ("LOW", 36),
-        }
-    }
-
     /// The bulleted list of the issues cell. `links`: release links.
-    fn issues(&self, links: bool) -> Vec<String> {
+    fn issues(&self, links: bool) -> Vec<Issue> {
         let mut issues = self.security.as_ref().map_or_else(Vec::new, details);
         if let Some(version) = &self.in_range {
-            issues.push(format!("in range: {version}"));
+            issues.push(item(format!("in range: {version}")));
         }
         if let Some(update) = &self.update {
             let change = match update.change {
@@ -106,21 +128,32 @@ impl Finding {
                 Change::Minor => "minor",
                 Change::Patch => "patch",
             };
-            issues.push(format!("{change} release"));
+            issues.push(item(format!("{change} release")));
         }
         if self.deprecated {
-            issues.push("deprecated".to_owned());
+            issues.push(item("deprecated".to_owned()));
         }
         if let Some(url) = &self.notice {
-            issues.push(format!("end of life notice: {url}"));
+            issues.push(item(format!("end of life notice: {url}")));
         }
         match &self.notes {
-            Some((url, Some(date))) if links => issues.push(format!("released {date} {url}")),
-            Some((_, Some(date))) => issues.push(format!("released {date}")),
-            Some((url, None)) if links => issues.push(format!("release notes {url}")),
+            Some((url, Some(date))) if links => issues.push(item(format!("released {date} {url}"))),
+            Some((_, Some(date))) => issues.push(item(format!("released {date}"))),
+            Some((url, None)) if links => issues.push(item(format!("release notes {url}"))),
             _ => {}
         }
         issues
+    }
+}
+
+impl Urgency {
+    /// The severity cell, and the style of its badge.
+    fn badge(self) -> (&'static str, &'static str) {
+        match self {
+            Self::High => ("● HIGH", "1;97;41"), // bold white on red
+            Self::Mid => ("● MID", "1;30;43"),   // bold black on yellow
+            Self::Low => ("● LOW", "36"),
+        }
     }
 }
 
@@ -130,12 +163,12 @@ fn malware(advice: &Advice) -> Option<&String> {
 }
 
 /// The bullets of a finding with advisories: every advisory, malware first.
-fn details(security: &Security) -> Vec<String> {
+fn details(security: &Security) -> Vec<Issue> {
     let advice = &security.advice;
-    let mut lines: Vec<String> = advice
+    let mut lines: Vec<Issue> = advice
         .iter()
         .filter_map(malware)
-        .map(|id| format!("MALICIOUS {id} : remove this version"))
+        .map(|id| styled("✖", &format!("MALICIOUS {id} : remove this version"), ALARM))
         .collect();
     let others = advice.iter().filter(|a| malware(a).is_none());
     lines.extend(others.filter_map(advisory));
@@ -155,14 +188,14 @@ fn details(security: &Security) -> Vec<String> {
             } else if !verified {
                 notes.push("may have other advisories");
             }
-            if notes.is_empty() {
-                format!("fix: {version}")
-            } else {
-                format!("fix: {version} ({})", notes.join(", "))
+            let mut text = format!("fix: {version}");
+            if !notes.is_empty() {
+                text += &format!(" ({})", notes.join(", "));
             }
+            styled("✔", &text, GREEN)
         }
-        Fix::None => "no patched version".to_owned(),
-        Fix::Unknown => "patch unknown".to_owned(),
+        Fix::None => styled("✖", "no patched version", RED),
+        Fix::Unknown => styled("·", "patch unknown", DIM),
     });
     let total = security.places.len();
     if total > 0 {
@@ -174,7 +207,7 @@ fn details(security: &Security) -> Vec<String> {
             .take(PLACES)
             .map(String::as_str)
             .collect();
-        lines.push(if shown.is_empty() {
+        let line = if shown.is_empty() {
             format!("installed at: {}", count(total, "place"))
         } else {
             let mut line = format!("installed at: {}", shown.join(", "));
@@ -182,37 +215,42 @@ fn details(security: &Security) -> Vec<String> {
                 line += &format!(" (+{} more)", total - shown.len());
             }
             line
-        });
+        };
+        lines.push(styled("•", &line, DIM));
     }
     if security.dev {
-        lines.push("dev only".to_owned());
+        lines.push(item("dev only".to_owned()));
     }
     lines
 }
 
-/// "GHSA-… high 8.1", and whether it is exploited or unconfirmed.
-fn advisory(advice: &Advice) -> Option<String> {
+/// "▲ GHSA-… high 8.1", and whether it is exploited or unconfirmed.
+fn advisory(advice: &Advice) -> Option<Issue> {
     let id = advice.ids.first()?;
-    let severity = match advice.severity {
-        None => "severity unknown",
-        Some(Severity::Low) => "low",
-        Some(Severity::Medium) => "medium",
-        Some(Severity::High) => "high",
-        Some(Severity::Critical) => "critical",
+    let (mark, severity, style) = match advice.severity {
+        None => ("·", "severity unknown", DIM),
+        Some(Severity::Low) => ("·", "low", DIM),
+        Some(Severity::Medium) => ("■", "medium", YELLOW),
+        Some(Severity::High) => ("▲", "high", RED),
+        Some(Severity::Critical) => ("▲", "critical", ALARM),
     };
-    let mut text = format!("{id} {severity}");
+    let mut issue = vec![(mark.to_owned(), style), (id.clone(), "")];
+    let mut add = |text: &str, style| {
+        issue.extend(text.split(' ').map(|word| (word.to_owned(), style)));
+    };
+    add(severity, style);
     if advice.severity.is_some()
         && let Some(tenths) = advice.cvss.as_ref().and_then(|cvss| cvss.tenths)
     {
-        text += &format!(" {}.{}", tenths / 10, tenths % 10);
+        add(&format!("{}.{}", tenths / 10, tenths % 10), "");
     }
     if advice.exploited {
-        text += " exploited (KEV)";
+        add("exploited (KEV)", ALARM);
     }
     if !advice.sure {
-        text += " unconfirmed";
+        add("unconfirmed", "");
     }
-    Some(text)
+    Some(issue)
 }
 
 /// The table width: COLUMNS when it is sensible, else 100.
@@ -228,18 +266,60 @@ fn chars(text: &str) -> usize {
     text.chars().count()
 }
 
+/// A line of a cell: as printed, and the columns it takes.
+type Line = (String, usize);
+
+fn line(text: &str, style: &str, color: bool) -> Line {
+    (paint(text, style, color), chars(text))
+}
+
 /// A bullet with a hanging indent. A word is never split: a long URL or id overflows.
-fn wrap(issue: &str, width: usize) -> Vec<String> {
-    let mut lines = vec!["•".to_owned()];
-    for word in issue.split(' ') {
+fn wrap(issue: &[(String, &str)], width: usize, color: bool) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    for (word, style) in issue {
+        let painted = paint(word, style, color);
         match lines.last_mut() {
-            Some(line) if chars(line) <= 2 || chars(line) + 1 + chars(word) <= width => {
-                line.push(' ');
-                line.push_str(word);
+            Some((text, used)) if *used <= 2 || *used + 1 + chars(word) <= width => {
+                text.push(' ');
+                text.push_str(&painted);
+                *used += 1 + chars(word);
             }
-            _ => lines.push(format!("  {word}")),
+            Some(_) => lines.push((format!("  {painted}"), 2 + chars(word))),
+            None => lines.push((painted, chars(word))),
         }
     }
+    lines
+}
+
+/// The rounded box above the table: how many findings of each urgency.
+fn banner(findings: &[Finding], color: bool, width: usize) -> Vec<String> {
+    let mut counts: Line = Default::default();
+    for (urgency, style) in [
+        (Urgency::High, ALARM),
+        (Urgency::Mid, "1;33"),
+        (Urgency::Low, "36"),
+    ] {
+        let n = findings.iter().filter(|f| f.urgency == urgency).count();
+        if n > 0 {
+            let text = format!("● {n} {}", &urgency.badge().0["● ".len()..]);
+            let gap = if counts.1 > 0 { "   " } else { "" };
+            counts.0 += &format!("{gap}{}", paint(&text, style, color));
+            counts.1 += gap.len() + chars(&text);
+        }
+    }
+    let inner = width - 2;
+    let edge = "─".repeat(inner);
+    let mut lines = vec![format!("╭{edge}╮")];
+    let total = count(findings.len(), "actionable finding");
+    for (text, used) in [
+        line("stack-check", BOLD, color),
+        counts,
+        line(&total, "", color),
+    ] {
+        let pad = " ".repeat((inner - 2).saturating_sub(used));
+        lines.push(format!("│ {text}{pad} │"));
+    }
+    lines.push(format!("╰{edge}╯"));
     lines
 }
 
@@ -256,47 +336,52 @@ fn table(findings: &[&Finding], color: bool, links: bool, width: usize) -> Vec<S
     let used = widths[..4].iter().sum::<usize>() + 3 * widths.len() + 1;
     widths[4] = width.saturating_sub(used).max(ISSUES);
 
-    let rule = |left: &str, middle: &str, right: &str| {
-        let cells = widths.map(|width| "─".repeat(width + 2));
+    let rule = |left: &str, fill: &str, middle: &str, right: &str| {
+        let cells = widths.map(|width| fill.repeat(width + 2));
         format!("{left}{}{right}", cells.join(middle))
     };
-    let row = |cells: [&str; 5], code: Option<u8>| {
-        let mut line = "│".to_owned();
-        for (column, (text, width)) in cells.into_iter().zip(widths).enumerate() {
-            let mut cell = format!("{text:<width$}");
-            // after padding: escape codes take no columns
-            if let Some(code) = code.filter(|_| column == 1 && !text.is_empty()) {
-                cell = cell.replacen(text, &format!("\x1b[{code}m{text}\x1b[0m"), 1);
-            }
-            line += &format!(" {cell} │");
+    let row = |cells: [Option<&Line>; 5]| {
+        let mut out = "│".to_owned();
+        for (cell, width) in cells.into_iter().zip(widths) {
+            let (text, used) = cell.map_or(("", 0), |(text, used)| (text.as_str(), *used));
+            out += &format!(" {text}{} │", " ".repeat(width.saturating_sub(used)));
         }
-        line
+        out
     };
 
-    let mut lines = vec![rule("┌", "┬", "┐"), row(HEADINGS, None)];
+    let headings = HEADINGS.map(|heading| line(heading, "", color));
+    let mut lines = vec![
+        rule("┌", "─", "┬", "┐"),
+        row(std::array::from_fn(|column| Some(&headings[column]))),
+    ];
+    let mut group = None;
     for finding in findings {
-        lines.push(rule("├", "┼", "┤"));
-        let (word, code) = finding.word();
+        lines.push(match group.replace(finding.urgency) {
+            None => rule("┝", "━", "┿", "┥"),
+            Some(urgency) if urgency != finding.urgency => rule("╞", "═", "╪", "╡"),
+            Some(_) => rule("├", "─", "┼", "┤"),
+        });
+        let (word, style) = finding.urgency.badge();
         let name: Vec<char> = finding.name.as_str().chars().collect();
-        let latest = finding.update.as_ref();
-        let columns: [Vec<String>; 5] = [
-            name.chunks(PACKAGE).map(|c| c.iter().collect()).collect(),
-            vec![word.to_owned()],
-            vec![finding.installed.to_string()],
-            vec![latest.map_or_else(|| "-".to_owned(), |u| u.version.to_string())],
+        let latest = finding.update.as_ref().map(|u| u.version.to_string());
+        let columns: [Vec<Line>; 5] = [
+            name.chunks(PACKAGE)
+                .map(|c| line(&c.iter().collect::<String>(), BOLD, color))
+                .collect(),
+            vec![line(word, style, color)],
+            vec![line(&finding.installed.to_string(), "", color)],
+            vec![latest.map_or_else(|| line("-", "", color), |v| line(&v, GREEN, color))],
             finding
                 .issues(links)
                 .iter()
-                .flat_map(|issue| wrap(issue, widths[4]))
+                .flat_map(|issue| wrap(issue, widths[4], color))
                 .collect(),
         ];
         for i in 0..columns.iter().map(Vec::len).max().unwrap_or(0) {
-            let cells =
-                std::array::from_fn(|column| columns[column].get(i).map_or("", String::as_str));
-            lines.push(row(cells, color.then_some(code)));
+            lines.push(row(std::array::from_fn(|column| columns[column].get(i))));
         }
     }
-    lines.push(rule("└", "┴", "┘"));
+    lines.push(rule("└", "─", "┴", "┘"));
     lines
 }
 
@@ -335,15 +420,15 @@ impl Report {
 
     pub fn render(&mut self, color: bool, width: usize) -> String {
         self.tidy();
-        let total = self.findings.len();
-        let header = if total > 0 {
-            count(total, "actionable finding")
-        } else if self.checked == 0 && self.advised == 0 && !self.gaps.is_empty() {
+        let header = if self.checked == 0 && self.advised == 0 && !self.gaps.is_empty() {
             "Nothing was checked.".to_owned()
         } else {
             "No known actionable findings in checked sources.".to_owned()
         };
-        let mut lines = vec![format!("[stack-check] {header}")];
+        let mut lines = Vec::new();
+        if self.findings.is_empty() {
+            lines.push(format!("[stack-check] {header}"));
+        }
         let (mut others, mut hidden) = (0, 0);
         let mut shown = Vec::new();
         for finding in &self.findings {
@@ -357,7 +442,9 @@ impl Report {
             shown.push(finding);
         }
         if !shown.is_empty() {
-            lines.extend(table(&shown, color, self.links, width));
+            let table = table(&shown, color, self.links, width);
+            lines.extend(banner(&self.findings, color, chars(&table[0])));
+            lines.extend(table);
         }
         if hidden > 0 {
             lines.push(format!("      {hidden} more not shown"));
@@ -496,6 +583,20 @@ mod tests {
         rule("┌", "┬", "┐") + &row(headings)
     }
 
+    fn heavy(left: &str, fill: &str, middle: &str, right: &str) -> String {
+        let cells = [9, 10, 9, 8, 58].map(|n| fill.repeat(n));
+        format!("{left}{}{right}\n", cells.join(middle))
+    }
+
+    fn banner(counts: &str, total: &str) -> String {
+        let line = "─".repeat(98);
+        let mut text = format!("╭{line}╮\n");
+        for content in ["stack-check", counts, total] {
+            text += &format!("│ {content:96} │\n");
+        }
+        text + &format!("╰{line}╯\n")
+    }
+
     fn render(report: &mut Report) -> String {
         report.render(false, 100)
     }
@@ -521,37 +622,118 @@ mod tests {
         let split = rule("├", "┼", "┤");
         let table = [
             top(),
-            split.clone(),
-            row(["a", "MID", "1.0.0", "2.0.0", "• in range: 1.4.0"]),
+            heavy("┝", "━", "┿", "┥"),
+            row(["a", "● MID", "1.0.0", "2.0.0", "• in range: 1.4.0"]),
             row(["", "", "", "", "• major release"]),
             row(["", "", "", "", "• deprecated"]),
             split.clone(),
-            row(["b", "MID", "1.0.0", "1.1.0", "• minor release"]),
-            split,
-            row(["c", "LOW", "1.0.0", "1.0.1", "• patch release"]),
+            row(["b", "● MID", "1.0.0", "1.1.0", "• minor release"]),
+            heavy("╞", "═", "╪", "╡"),
+            row(["c", "● LOW", "1.0.0", "1.0.1", "• patch release"]),
             rule("└", "┴", "┘"),
         ]
         .concat();
         assert_eq!(
             render(&mut report),
             format!(
-                "[stack-check] 3 actionable findings\n{table}\
+                "{}{table}\
                  4 package versions checked on the npm registry | 0 package versions checked for known advisories\n\
                  Packages: https://www.npmjs.com/package/<name>\n\
-                 Next check: 6h | No dependencies modified\n"
+                 Next check: 6h | No dependencies modified\n",
+                banner("● 2 MID   ● 1 LOW", "3 actionable findings")
             )
         );
     }
 
+    /// The text as the terminal shows it: without the colour codes.
+    fn visible(text: &str) -> String {
+        let mut parts = text.split('\x1b');
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            out += part.split_once('m').expect("a colour code").1;
+        }
+        out
+    }
+
+    fn colourful() -> Report {
+        let rated = |id: &str, severity| Advice {
+            severity,
+            ..advice(&[id], true, false)
+        };
+        let advisories = vec![
+            advice(&["MAL-1"], true, true),
+            Advice {
+                exploited: true,
+                ..rated("GHSA-c", Some(Severity::Critical))
+            },
+            rated("GHSA-h", Some(Severity::High)),
+            rated("GHSA-m", Some(Severity::Medium)),
+            rated("GHSA-l", Some(Severity::Low)),
+            rated("GHSA-u", None),
+        ];
+        let places = ["node_modules/a"];
+        report(vec![
+            advised("a", security(advisories, fix(true, false), &places, false)),
+            advised("n", security(Vec::new(), Fix::None, &[], false)),
+            patch("c"),
+        ])
+    }
+
     #[test]
-    fn color_is_on_the_urgency_word_only() {
-        let block = report(vec![patch("a")]).render(true, 100);
-        assert!(
-            block.contains("│ a       │ \x1b[36mLOW\x1b[0m      │ 1.0.0   │"),
-            "{block:?}"
-        );
-        assert_eq!(block.matches('\x1b').count(), 2);
-        assert!(!render(&mut report(vec![patch("a")])).contains('\x1b'));
+    fn colours_and_markers() {
+        let coloured = colourful().render(true, 100);
+        let plain = colourful().render(false, 100);
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        assert_eq!(visible(&coloured), plain);
+        for (code, text) in [
+            ("1;97;41", "● HIGH"),
+            ("1;30;43", "● MID"),
+            ("36", "● LOW"),
+            ("1", "a"),
+            ("1;31", "✖"),
+            ("1;31", "MALICIOUS"),
+            ("1;31", "▲"),
+            ("1;31", "critical"),
+            ("1;31", "(KEV)"),
+            ("31", "high"),
+            ("33", "■"),
+            ("2", "·"),
+            ("32", "✔"),
+            ("31", "patched"),
+            ("32", "1.0.1"),
+            ("2", "installed"),
+        ] {
+            let painted = format!("\x1b[{code}m{text}\x1b[0m");
+            assert!(coloured.contains(&painted), "{painted:?} in {coloured:?}");
+        }
+        for marked in [
+            "✖ MALICIOUS MAL-1",
+            "▲ GHSA-c critical exploited (KEV)",
+            "▲ GHSA-h high",
+            "■ GHSA-m medium",
+            "· GHSA-l low",
+            "· GHSA-u severity unknown",
+            "✔ fix: 2.0.0",
+            "✖ no patched version",
+            "● 1 HIGH   ● 1 MID   ● 1 LOW",
+        ] {
+            assert!(plain.contains(marked), "{marked} in {plain}");
+        }
+    }
+
+    #[test]
+    fn every_box_line_has_the_same_visible_width() {
+        for width in [60, 100, 200] {
+            for color in [false, true] {
+                let block = visible(&colourful().render(color, width));
+                let lengths: BTreeSet<_> = block
+                    .lines()
+                    .filter(|line| line.starts_with(['╭', '╰', '┌', '│', '┝', '╞', '├', '└']))
+                    .map(chars)
+                    .collect();
+                assert_eq!(lengths.len(), 1, "{block}"); // 60 columns get a wider table
+            }
+        }
     }
 
     #[test]
@@ -568,9 +750,14 @@ mod tests {
         let rows: Vec<_> = cells(&block).iter().map(|c| c[..3].join(" ")).collect();
         assert_eq!(
             rows,
-            ["z MID 1.0.0", "a LOW 1.0.0", "a LOW 1.0.1", "b LOW 1.0.0"]
+            [
+                "z ● MID 1.0.0",
+                "a ● LOW 1.0.0",
+                "a ● LOW 1.0.1",
+                "b ● LOW 1.0.0"
+            ]
         );
-        assert!(block.starts_with("[stack-check] 4 actionable findings\n"));
+        assert!(block.contains("│ 4 actionable findings "), "{block}");
     }
 
     /// The first line of each finding's row.
@@ -578,7 +765,7 @@ mod tests {
         let lines: Vec<_> = block.lines().collect();
         lines
             .windows(2)
-            .filter(|pair| pair[0].starts_with('├'))
+            .filter(|pair| pair[0].starts_with(['┝', '╞', '├']))
             .map(|pair| pair[1].split('│').skip(1).map(str::trim).collect())
             .collect()
     }
@@ -593,10 +780,10 @@ mod tests {
             findings.push(high);
         }
         let block = render(&mut report(findings));
-        assert_eq!(block.matches("│ HIGH ").count(), 25);
-        assert_eq!(block.matches("│ LOW ").count(), 20);
+        assert_eq!(block.matches("│ ● HIGH ").count(), 25);
+        assert_eq!(block.matches("│ ● LOW ").count(), 20);
         assert!(block.contains("\n      5 more not shown\n"), "{block}");
-        assert!(block.starts_with("[stack-check] 50 actionable findings\n"));
+        assert!(block.contains("│ 50 actionable findings "), "{block}");
     }
 
     #[test]
@@ -604,7 +791,7 @@ mod tests {
         let finding = finding("a", None, None, true);
         assert_eq!(finding.urgency, Urgency::Mid);
         let block = render(&mut report(vec![finding]));
-        let expected = row(["a", "MID", "1.0.0", "-", "• deprecated"]);
+        let expected = row(["a", "● MID", "1.0.0", "-", "• deprecated"]);
         assert!(block.contains(&expected), "{block}");
     }
 
@@ -647,7 +834,7 @@ mod tests {
         let lengths: BTreeSet<_> = report
             .render(false, 90)
             .lines()
-            .filter(|line| line.starts_with(['┌', '│', '├', '└']))
+            .filter(|line| line.starts_with(['┌', '│', '┝', '├', '└']))
             .map(|line| line.chars().count())
             .collect();
         assert_eq!(lengths, BTreeSet::from([90]));
@@ -785,33 +972,33 @@ mod tests {
         let issue = |text| row(["", "", "", "", text]);
         let table = [
             top(),
-            split.clone(),
+            heavy("┝", "━", "┿", "┥"),
             row([
                 "a",
-                "HIGH",
+                "● HIGH",
                 "1.0.0",
                 "-",
-                "• MALICIOUS MAL-1 : remove this version",
+                "✖ MALICIOUS MAL-1 : remove this version",
             ]),
-            issue("• GHSA-x high 8.1 exploited (KEV)"),
-            issue("• OSV-z severity unknown unconfirmed"),
-            issue("• fix: 2.0.0 (breaking, may have other advisories)"),
+            issue("▲ GHSA-x high 8.1 exploited (KEV)"),
+            issue("· OSV-z severity unknown unconfirmed"),
+            issue("✔ fix: 2.0.0 (breaking, may have other advisories)"),
             issue("• installed at: node_modules/a, node_modules/b,"),
             issue("  node_modules/c (+2 more)"),
             issue("• dev only"),
             split.clone(),
-            row(["c", "HIGH", "1.0.0", "1.0.1", "• GHSA-0 high"]),
-            issue("• GHSA-1 high"),
-            issue("• GHSA-2 high"),
-            issue("• GHSA-3 high"),
-            issue("• GHSA-4 high"),
-            issue("• GHSA-5 high"),
-            issue("• GHSA-6 high"),
-            issue("• no patched version"),
+            row(["c", "● HIGH", "1.0.0", "1.0.1", "▲ GHSA-0 high"]),
+            issue("▲ GHSA-1 high"),
+            issue("▲ GHSA-2 high"),
+            issue("▲ GHSA-3 high"),
+            issue("▲ GHSA-4 high"),
+            issue("▲ GHSA-5 high"),
+            issue("▲ GHSA-6 high"),
+            issue("✖ no patched version"),
             issue("• patch release"),
-            split,
-            row(["b", "MID", "1.0.0", "-", "• GHSA-z high unconfirmed"]),
-            issue("• patch unknown"),
+            heavy("╞", "═", "╪", "╡"),
+            row(["b", "● MID", "1.0.0", "-", "▲ GHSA-z high unconfirmed"]),
+            issue("· patch unknown"),
             issue("• installed at: node_modules/b"),
             rule("└", "┴", "┘"),
         ]
@@ -819,13 +1006,14 @@ mod tests {
         assert_eq!(
             render(&mut report),
             format!(
-                "[stack-check] 3 actionable findings\n{table}\
+                "{}{table}\
                  1 package version checked on the npm registry | 3 package versions checked for known advisories\n\
                  Details: https://github.com/advisories/<GHSA id>\n\
                  Details: https://osv.dev/vulnerability/<id>\n\
                  Advisory data: OSV and GitHub Advisory Database (CC-BY 4.0)\n\
                  Packages: https://www.npmjs.com/package/<name>\n\
-                 Next check: 6h | No dependencies modified\n"
+                 Next check: 6h | No dependencies modified\n",
+                banner("● 2 HIGH   ● 1 MID", "3 actionable findings")
             )
         );
     }
@@ -838,7 +1026,7 @@ mod tests {
         let found = security(many, Fix::None, &[], false);
         let block = render(&mut report(vec![advised("a", found)]));
         for i in 0..40 {
-            assert!(block.contains(&format!("• GHSA-{i:02} high ")), "{block}");
+            assert!(block.contains(&format!("▲ GHSA-{i:02} high ")), "{block}");
         }
         assert!(!block.contains("more"), "{block}");
     }
@@ -855,8 +1043,8 @@ mod tests {
         }
         let block = render(&mut report(findings));
         assert_eq!(block.matches("│ zz").count(), 25);
-        assert_eq!(block.matches("• fix: 2.0.0 ").count(), 25);
-        assert_eq!(block.matches("│ LOW ").count(), 20);
+        assert_eq!(block.matches("✔ fix: 2.0.0 ").count(), 25);
+        assert_eq!(block.matches("│ ● LOW ").count(), 20);
         assert!(block.contains("\n      5 more not shown\n"), "{block}");
     }
 
