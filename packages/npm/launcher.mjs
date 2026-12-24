@@ -2,9 +2,11 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
+export const NAME = 'stack-update-checker'; // PLACEHOLDER: final name is the maintainer's choice
 export const VENDORED = '.stack-check/run.mjs';
 export const KEY = 'stackUpdateChecker';
 export const CHECKER = 'stack-check-scan';
@@ -55,6 +57,28 @@ export function unwrapPkg(pkg, script = 'dev') {
   }
   out.scripts[script] = command;
   return { pkg: out, changed: true };
+}
+
+export function setEnabled(pkg, on) {
+  if (on ? pkg[KEY]?.enabled === undefined : pkg[KEY]?.enabled === false) return { pkg, changed: false };
+  const out = structuredClone(pkg);
+  out[KEY] = { ...out[KEY], enabled: false };
+  if (on) {
+    delete out[KEY].enabled;
+    if (Object.keys(out[KEY]).length === 0) delete out[KEY];
+  }
+  return { pkg: out, changed: true };
+}
+
+// only the installed platform package, never PATH
+export function checkerPath(dir) {
+  try {
+    const main = createRequire(join(dir, 'package.json')).resolve(`${NAME}/package.json`);
+    const pkg = createRequire(main).resolve(`${NAME}-${process.platform}-${process.arch}/package.json`);
+    return join(dirname(pkg), CHECKER + (process.platform === 'win32' ? '.exe' : ''));
+  } catch {
+    return undefined;
+  }
 }
 
 export function readPkg(dir) {
@@ -121,7 +145,8 @@ function signalTree(app, signal) {
 }
 
 export function run(dir, script, args) {
-  const original = readPkg(dir).pkg[KEY]?.originalScripts?.[script];
+  const { pkg } = readPkg(dir);
+  const original = pkg[KEY]?.originalScripts?.[script];
   if (typeof original !== 'string') {
     console.error(`stack-check: no stored "${script}" script; run \`stack-check init\``);
     process.exit(1);
@@ -131,9 +156,10 @@ export function run(dir, script, args) {
     shell: scriptShell(),
   });
   let checker;
-  if (!process.env.CI) {
+  const binary = checkerPath(dir);
+  if (binary && !process.env.CI && process.env.NODE_ENV !== 'production' && pkg[KEY]?.enabled !== false) {
     try {
-      checker = spawn(CHECKER, [], { stdio: ['pipe', 2, 2] });
+      checker = spawn(binary, [], { stdio: ['pipe', 2, 2] });
       checker.on('error', () => {});
     } catch {
       // the checker must never affect the app
@@ -180,10 +206,15 @@ export function main(argv, dir = process.cwd(), platform = process.platform) {
     if (warning) console.error(`stack-check: ${warning}`);
     if (!pkg[KEY]?.originalScripts) rmSync(join(dir, '.stack-check'), { recursive: true, force: true });
     if (changed || !warning) console.log(changed ? 'stack-check: removed' : 'stack-check: nothing to remove');
+  } else if (command === 'enable' || command === 'disable') {
+    const fmt = readPkg(dir);
+    const { pkg, changed } = setEnabled(fmt.pkg, command === 'enable');
+    if (changed) writePkg(dir, pkg, fmt);
+    console.log(`stack-check: ${changed ? '' : 'already '}${command}d`);
   } else if (command === 'run' && script) {
     run(dir, script, argv.slice(2));
   } else {
-    console.error('usage: stack-check init|remove [script] | run <script> [args...]');
+    console.error('usage: stack-check init|remove [script] | enable | disable | run <script> [args...]');
     process.exitCode = 2;
   }
 }

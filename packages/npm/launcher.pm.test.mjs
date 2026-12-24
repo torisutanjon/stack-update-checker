@@ -3,14 +3,13 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isolatedEnv } from '../../scripts/probe-install-hooks.mjs';
-import { CHECKER, KEY, wrapperFor } from './launcher.mjs';
+import { CHECKER, KEY, NAME, wrapperFor } from './launcher.mjs';
 
-const NAME = 'stack-update-checker';
 const DEV = 'FOO=1 node app.mjs "$npm_lifecycle_event" && echo "$0 $FOO"';
 const ARGS = ['a', 'b c'];
 // prints its args; SC_EXPECT waits for the checker (it is killed when the app exits), SC_WAIT hangs
@@ -58,7 +57,6 @@ let tarball;
 function makeEnv(tmp) {
   return {
     ...isolatedEnv(process.env, tmp),
-    PATH: join(tmp, 'bin') + delimiter + process.env.PATH,
     BUN_INSTALL: join(tmp, 'bun'),
     YARN_CACHE_FOLDER: join(tmp, 'yarn-cache'),
     npm_config_audit: 'false',
@@ -77,9 +75,12 @@ function exec([bin, argv], cwd, env) {
 function consumer() {
   const tmp = mkdtempSync(join(root, 'c-'));
   const project = join(tmp, 'project');
-  for (const dir of ['project', 'home', 'bin']) mkdirSync(join(tmp, dir));
+  // the fake platform package sits above the project, where no uninstall touches it
+  const platform = join(tmp, 'node_modules', `${NAME}-${process.platform}-${process.arch}`);
+  for (const dir of [project, join(tmp, 'home'), platform]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(tmp, '.npmrc'), '');
-  writeFileSync(join(tmp, 'bin', CHECKER), FAKE, { mode: 0o755 });
+  writeFileSync(join(platform, 'package.json'), '{}');
+  writeFileSync(join(platform, CHECKER), FAKE, { mode: 0o755 });
   writeFileSync(join(project, 'app.mjs'), APP);
   const pkg = { name: 'consumer', version: '1.0.0', private: true, scripts: { dev: DEV } };
   writeFileSync(join(project, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');

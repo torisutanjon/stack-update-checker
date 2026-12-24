@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CHECKER, KEY, VENDORED, main, readPkg, scriptShell, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
+import { CHECKER, KEY, NAME, VENDORED, checkerPath, main, readPkg, scriptShell, setEnabled, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
 
 const LAUNCHER = fileURLToPath(new URL('./launcher.mjs', import.meta.url));
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
@@ -46,6 +46,15 @@ if (CHECKER_MODE === 'sleep') setTimeout(() => {}, 30000);
 else process.stdin.on('data', (d) => writeFileSync('checker.bytes', String((bytes += d.length)))).on('end', () => writeFileSync('checker.eof', ''));
 `;
 
+// only projects under WITH can resolve the checker packages; BIN is a decoy that must never run
+const WITH = join(ROOT, 'with');
+const PLATFORM = `${NAME}-${process.platform}-${process.arch}`;
+for (const name of [NAME, PLATFORM]) {
+  mkdirSync(join(WITH, 'node_modules', name), { recursive: true });
+  writeFileSync(join(WITH, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '0.0.0' }));
+}
+writeFileSync(join(WITH, 'node_modules', PLATFORM, CHECKER), FAKE_CHECKER, { mode: 0o755 });
+
 const BIN = join(ROOT, 'bin');
 mkdirSync(BIN);
 writeFileSync(join(BIN, CHECKER), FAKE_CHECKER, { mode: 0o755 });
@@ -58,15 +67,15 @@ const read = (dir, file) => readFileSync(join(dir, file), 'utf8');
 const cli = (dir, args, opts = {}) =>
   spawnSync(process.execPath, [LAUNCHER, ...args], { cwd: dir, env: env(), encoding: 'utf8', timeout: 10000, ...opts });
 
-function project(dev = 'node app.mjs') {
-  const dir = mkdtempSync(join(ROOT, 'p-'));
+function project(dev = 'node app.mjs', base = WITH) {
+  const dir = mkdtempSync(join(base, 'p-'));
   writeFileSync(join(dir, 'app.mjs'), APP);
   writeFileSync(join(dir, 'package.json'), json({ name: 'x', scripts: { dev } }));
   return dir;
 }
 
-function ready(dev) {
-  const dir = project(dev);
+function ready(dev, base) {
+  const dir = project(dev, base);
   const res = cli(dir, ['init']);
   assert.equal(res.status, 0, res.stderr);
   return dir;
@@ -118,7 +127,7 @@ async function waiting(opts, dev) {
 }
 
 after(() => {
-  for (const dir of readdirSync(ROOT)) {
+  for (const dir of [...readdirSync(ROOT), ...readdirSync(WITH).map((d) => join('with', d))]) {
     for (const file of ['app.pid', 'checker.pid']) {
       const path = join(ROOT, dir, file);
       if (existsSync(path)) spawned.add(Number(readFileSync(path, 'utf8')));
@@ -275,12 +284,13 @@ test('10 SIGINT to the process group leaves nothing', async () => {
 test('11 an absent or failing checker changes nothing', () => {
   const dir = ready();
   const extra = { APP_MODE: 'exit:3' };
-  const absent = run(dir, ['z'], { ...extra, PATH: BASE_PATH });
+  const bare = ready(undefined, ROOT);
+  const absent = run(bare, ['z'], extra);
   const failing = run(dir, ['z'], { ...extra, CHECKER_MODE: 'exit1', APP_AWAIT_CHECKER: '1' });
   assert.equal(absent.status, 3);
   assert.equal(failing.status, 3);
   assert.equal(absent.stderr, '');
-  assert.equal(failing.stdout, absent.stdout);
+  assert.equal(failing.stdout, absent.stdout.replace(bare, dir));
 });
 
 test('12 a slow checker is killed when the app exits', async () => {
@@ -410,4 +420,38 @@ test('23 init is refused on Windows, remove is not', (t) => {
   const done = ready();
   main(['remove'], done, 'win32');
   assert.equal(JSON.parse(read(done, 'package.json')).scripts.dev, 'node app.mjs');
+});
+
+test('24 a checker on PATH is ignored', () => {
+  const dir = ready(undefined, ROOT);
+  assert.equal(checkerPath(dir), undefined);
+  const res = run(dir, [], { APP_DELAY: '500' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stderr, '');
+  assert.equal(existsSync(join(dir, 'checker.pid')), false);
+});
+
+test('25 disable stops the checker, enable restores the bytes', () => {
+  const dir = ready();
+  const bytes = read(dir, 'package.json');
+  assert.equal(cli(dir, ['disable']).status, 0);
+  assert.equal(JSON.parse(read(dir, 'package.json'))[KEY].enabled, false);
+  assert.equal(run(dir, [], { APP_DELAY: '500' }).status, 0);
+  assert.equal(existsSync(join(dir, 'checker.pid')), false);
+  assert.equal(cli(dir, ['enable']).status, 0);
+  assert.equal(read(dir, 'package.json'), bytes);
+
+  const bare = project();
+  const plain = read(bare, 'package.json');
+  cli(bare, ['disable']);
+  cli(bare, ['enable']);
+  assert.equal(read(bare, 'package.json'), plain);
+  assert.deepEqual(setEnabled({}, true), { pkg: {}, changed: false });
+  assert.equal(setEnabled({ [KEY]: { enabled: false } }, false).changed, false);
+});
+
+test('26 production does not spawn the checker', () => {
+  const dir = ready();
+  assert.equal(run(dir, [], { NODE_ENV: 'production', APP_DELAY: '500' }).status, 0);
+  assert.equal(existsSync(join(dir, 'checker.pid')), false);
 });

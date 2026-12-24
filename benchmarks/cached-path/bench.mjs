@@ -2,13 +2,15 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { cpus, release, tmpdir, totalmem, type } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CHECKER, NAME } from '../../packages/npm/launcher.mjs';
 
 const path = (rel) => fileURLToPath(new URL(rel, import.meta.url));
 const SCRIPT = path('node/scan.mjs');
 const BINARY = path('rust/target/release/stack-check-scan');
 const LAUNCHER = path('../../packages/npm/launcher.mjs');
+const PACKAGES = [NAME, `${NAME}-${process.platform}-${process.arch}`];
 const IMPLS = { node: [process.execPath, [SCRIPT]], rust: [BINARY, []] };
 const SIZES = [100, 3000];
 
@@ -121,35 +123,34 @@ function cachedPath() {
 
 function endToEnd(size) {
   const dir = makeProject(size);
-  const bins = mkdtempSync(join(tmpdir(), 'suc-bins-'));
   try {
     const env = { ...process.env };
-    // CI skips the checker; npm_* would change which shell the launcher uses
-    for (const key of ['CI', 'npm_config_script_shell', 'npm_config_user_agent']) delete env[key];
+    // CI and production skip the checker; npm_* would change which shell the launcher uses
+    for (const key of ['CI', 'NODE_ENV', 'npm_config_script_shell', 'npm_config_user_agent']) delete env[key];
     const opts = { cwd: dir, env };
     exec(process.execPath, [LAUNCHER, 'init'], opts);
     const baseline = time('sh', ['-c', 'node app.js'], opts);
-    const variants = [['no checker on PATH', null], ['Node prototype', SCRIPT], ['Rust prototype', BINARY]];
-    const rows = variants.map(([label, target], i) => {
-      let PATH = env.PATH;
+    const [main, platform] = PACKAGES.map((name) => join(dir, 'node_modules', name));
+    const variants = [['no checker installed', null], ['Node prototype', SCRIPT], ['Rust prototype', BINARY]];
+    const rows = variants.map(([label, target]) => {
       if (target) {
-        const bin = join(bins, String(i));
-        mkdirSync(bin);
-        symlinkSync(target, join(bin, 'stack-check-scan'));
-        PATH = bin + delimiter + PATH;
+        rmSync(join(dir, 'node_modules'), { recursive: true, force: true });
+        for (const pkg of [main, platform]) {
+          mkdirSync(pkg, { recursive: true });
+          writeFileSync(join(pkg, 'package.json'), '{}');
+        }
+        const bin = join(platform, CHECKER);
+        symlinkSync(target, bin);
         // the launcher ignores checker failures, so prove it is a cache hit first
-        exec('stack-check-scan', ['seed'], { cwd: dir, env: { ...env, PATH } });
-        exec('stack-check-scan', [], { cwd: dir, env: { ...env, PATH } });
-      } else if (spawnSync('stack-check-scan', [], opts).error?.code !== 'ENOENT') {
-        throw new Error('a stack-check-scan is already on PATH');
+        exec(bin, ['seed'], opts);
+        exec(bin, [], opts);
       }
-      const run = time('node', ['.stack-check/run.mjs', 'run', 'dev'], { cwd: dir, env: { ...env, PATH } });
+      const run = time('node', ['.stack-check/run.mjs', 'run', 'dev'], opts);
       return { label, ...run, added50: run.p50 - baseline.p50, added95: run.p95 - baseline.p95 };
     });
     return { size, baseline, rows };
   } finally {
     rmSync(dir, { recursive: true, force: true });
-    rmSync(bins, { recursive: true, force: true });
   }
 }
 
