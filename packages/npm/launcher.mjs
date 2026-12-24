@@ -220,6 +220,45 @@ export function run(dir, script, args) {
   });
 }
 
+export function doctor(dir) {
+  const lines = [];
+  const check = (ok, text) => lines.push({ ok, text });
+  let pkg;
+  try {
+    pkg = readPkg(dir).pkg;
+    check(true, 'package.json is readable');
+  } catch (error) {
+    check(false, `package.json is not readable: ${error.message}`);
+    return lines;
+  }
+  const scripts = Object.keys(pkg[KEY]?.originalScripts ?? {});
+  const wrapped = scripts.length > 0 && scripts.every((script) => pkg.scripts?.[script] === wrapperFor(script));
+  check(wrapped, wrapped ? `wrapped: ${scripts.join(', ')}` : 'no wrapped script; run stack-check init');
+  const copy = join(dir, VENDORED);
+  const same = existsSync(copy) && readFileSync(fileURLToPath(import.meta.url)).equals(readFileSync(copy));
+  check(same, same ? `${VENDORED} is current` : `${VENDORED} is missing or differs from this launcher; run stack-check init`);
+  const enabled = pkg[KEY]?.enabled !== false;
+  check(enabled, enabled ? 'checks are enabled' : 'checks are disabled; run stack-check enable');
+
+  const name = `${NAME}-${process.platform}-${process.arch}`;
+  const binary = checkerPath(dir);
+  if (!binary) {
+    const musl = process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime;
+    check(false, `platform package ${name} not found${musl ? ' (musl Linux is not supported)' : ''}`);
+    return lines;
+  }
+  check(true, `platform package ${name} found`);
+  try {
+    const { version } = JSON.parse(readFileSync(join(dirname(binary), 'package.json'), 'utf8'));
+    const out = execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const ok = out === `${CHECKER} ${version}`;
+    check(ok, ok ? out : `checker reports "${out}", its package is ${version}`);
+  } catch (error) {
+    check(false, `checker does not run: ${error.message}`);
+  }
+  return lines;
+}
+
 export function main(argv, dir = process.cwd()) {
   const [command, script] = argv;
   if (command === 'init') {
@@ -244,10 +283,14 @@ export function main(argv, dir = process.cwd()) {
     const { pkg, changed } = setEnabled(fmt.pkg, command === 'enable');
     if (changed) writePkg(dir, pkg, fmt);
     console.log(`stack-check: ${changed ? '' : 'already '}${command}d`);
+  } else if (command === 'doctor') {
+    const lines = doctor(dir);
+    for (const { ok, text } of lines) console.log(`${ok ? 'ok  ' : 'FAIL'} ${text}`);
+    if (lines.some((line) => !line.ok)) process.exitCode = 1;
   } else if (command === 'run' && script) {
     run(dir, script, argv.slice(2));
   } else {
-    console.error('usage: stack-check init|remove [script] | enable | disable | run <script> [args...]');
+    console.error('usage: stack-check init|remove [script] | enable | disable | doctor | run <script> [args...]');
     process.exitCode = 2;
   }
 }

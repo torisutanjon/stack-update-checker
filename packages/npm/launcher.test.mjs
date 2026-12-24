@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CHECKER, KEY, NAME, VENDORED, checkerPath, cmdQuote, readPkg, scriptShell, setEnabled, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
+import { CHECKER, KEY, NAME, VENDORED, checkerPath, cmdQuote, doctor, readPkg, scriptShell, setEnabled, shellQuote, unwrapPkg, wrapPkg, wrapperFor, writePkg } from './launcher.mjs';
 
 const LAUNCHER = fileURLToPath(new URL('./launcher.mjs', import.meta.url));
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'suc-')));
@@ -40,7 +40,11 @@ else if (APP_MODE !== 'wait' && APP_MODE !== 'count' && APP_MODE !== 'cleanup' &
 
 const FAKE_CHECKER = `#!/usr/bin/env node
 const { writeFileSync } = require('node:fs');
-const { CHECKER_MODE } = process.env;
+const { CHECKER_MODE, CHECKER_VERSION = '0.0.0' } = process.env;
+if (process.argv[2] === '--version') {
+  console.log('stack-check-scan ' + CHECKER_VERSION);
+  process.exit(0);
+}
 let bytes = 0;
 writeFileSync('checker.bytes', '0');
 process.stdout.write('checker-out\\n');
@@ -468,4 +472,37 @@ test('26 production does not spawn the checker', () => {
   const dir = ready();
   assert.equal(run(dir, [], { NODE_ENV: 'production', APP_DELAY: '500' }).status, 0);
   assert.equal(existsSync(join(dir, 'checker.pid')), false);
+});
+
+const failed = (dir) => doctor(dir).filter((line) => !line.ok).map((line) => line.text);
+
+test('27 doctor passes a healthy project and the command reports it', () => {
+  const dir = ready();
+  assert.deepEqual(failed(dir), []);
+  assert.equal(doctor(dir).length, 6);
+  const res = cli(dir, ['doctor']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.stdout.trim().split('\n').length, 6);
+  const wrong = cli(dir, ['doctor'], { env: env({ CHECKER_VERSION: '9.9.9' }) });
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stdout, /FAIL .*9\.9\.9/);
+});
+
+test('28 doctor names what is wrong', () => {
+  assert.match(failed(project()).join('\n'), /run stack-check init/);
+
+  const stale = ready();
+  writeFileSync(join(stale, VENDORED), 'old');
+  assert.match(failed(stale).join('\n'), /run\.mjs/);
+
+  const off = ready();
+  cli(off, ['disable']);
+  assert.match(failed(off).join('\n'), /disabled/);
+
+  assert.ok(failed(ready(undefined, ROOT)).join('\n').includes(PLATFORM));
+
+  const broken = project();
+  writeFileSync(join(broken, 'package.json'), '{');
+  assert.equal(doctor(broken).length, 1);
+  assert.match(failed(broken)[0], /package\.json/);
 });
