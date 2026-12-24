@@ -1,6 +1,8 @@
 pub mod cache;
 pub mod github;
 pub mod kev;
+#[allow(dead_code)]
+mod lockfiles;
 pub mod markup;
 pub mod net;
 pub mod npm;

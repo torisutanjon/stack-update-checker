@@ -53,7 +53,7 @@ pub enum Gap {
     InstalledDiffers(usize),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
     pub name: String,
     pub alias: Option<String>,
@@ -74,7 +74,7 @@ pub struct Inventory {
 // also used for packages[""]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Manifest {
+pub(crate) struct Manifest {
     dependencies: Option<BTreeMap<String, String>>,
     dev_dependencies: Option<BTreeMap<String, String>>,
     optional_dependencies: Option<BTreeMap<String, String>>,
@@ -127,7 +127,7 @@ struct Entry {
     peer: bool,
 }
 
-type Declared = BTreeMap<String, (Kind, String)>;
+pub(crate) type Declared = BTreeMap<String, (Kind, String)>;
 
 pub fn discover(dir: &Path) -> Result<Inventory, ReadError> {
     let bytes = read(&dir.join("package.json"))?;
@@ -231,7 +231,7 @@ fn parse<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ReadError> {
     serde_json::from_slice(bytes).map_err(|_| ReadError::Invalid)
 }
 
-fn declared(m: &Manifest) -> Declared {
+pub(crate) fn declared(m: &Manifest) -> Declared {
     // npm's order, later wins
     [
         (Kind::Peer, &m.peer_dependencies),
@@ -249,7 +249,7 @@ fn declared(m: &Manifest) -> Declared {
 }
 
 /// (real name, range), or None when the spec is not a registry spec.
-fn registry_spec<'a>(key: &'a str, spec: &'a str) -> Option<(&'a str, &'a str)> {
+pub(crate) fn registry_spec<'a>(key: &'a str, spec: &'a str) -> Option<(&'a str, &'a str)> {
     let (name, range) = match spec.strip_prefix("npm:") {
         Some(rest) => {
             let (name, range) = match rest.rsplit_once('@') {
@@ -368,7 +368,7 @@ fn parse_lock(bytes: &[u8]) -> Result<(Vec<Dependency>, Option<Declared>), Gap> 
 }
 
 /// Bytes of name + alias + version + location copied into the inventory, shared by v1 and v2/v3.
-fn charge(total: &mut usize, parts: [usize; 4]) -> Result<(), Gap> {
+pub(crate) fn charge(total: &mut usize, parts: [usize; 4]) -> Result<(), Gap> {
     *total = parts.into_iter().fold(*total, usize::saturating_add);
     if *total > MAX_BYTES as usize {
         return Err(Gap::LockfileUnusable(ReadError::TooLarge));
@@ -463,7 +463,7 @@ fn origin(name: &str, version: Option<&str>, resolved: Option<&str>, bundled: bo
     Origin::Npmjs
 }
 
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty()
             && !p.starts_with('.')
@@ -479,7 +479,7 @@ fn safe_name(name: &str) -> bool {
         }
 }
 
-fn safe_version(version: &str) -> bool {
+pub(crate) fn safe_version(version: &str) -> bool {
     !version.is_empty()
         && version
             .chars()
