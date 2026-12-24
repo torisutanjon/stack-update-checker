@@ -277,6 +277,32 @@ fn launch_fake(
     (output.unwrap_or_else(|error| error), calls, asked)
 }
 
+/// The table as one line per finding: "HIGH a 1.0.0 2.0.0 • issue • issue".
+fn flat(output: String) -> String {
+    let mut text = String::new();
+    let mut row: [String; 5] = Default::default();
+    for line in output.lines() {
+        if let Some(line) = line.strip_prefix('│') {
+            for (i, (cell, part)) in row.iter_mut().zip(line.split('│')).enumerate() {
+                // a name is cut anywhere, the rest between words
+                if i > 0 && !cell.is_empty() && !part.trim().is_empty() {
+                    cell.push(' ');
+                }
+                *cell += part.trim();
+            }
+        } else if line.starts_with(['┌', '├', '└']) {
+            let [name, severity, current, latest, issues] = std::mem::take(&mut row);
+            if !name.is_empty() && name != "package" {
+                text += &format!("{severity} {name} {current} {latest} {issues}\n");
+            }
+        } else {
+            text += line;
+            text += "\n";
+        }
+    }
+    text
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_mode(
     fixture: &Fixture,
@@ -320,7 +346,7 @@ fn launch_mode(
     asked.sent.sort();
     asked.advisories.sort();
     asked.github.sort();
-    (output, calls, asked)
+    (output.map(flat), calls, asked)
 }
 
 /// One launch: the output and the names that reached the packument fetch, sorted.
@@ -398,7 +424,7 @@ fn failed_refresh_keeps_the_old_finding() {
     advance(&fixture, TTL);
     let (output, fetched) = launch_with(&fixture, |_, _| Err(FetchError::Unavailable));
     assert_eq!(fetched, ["a"]);
-    assert!(output.contains("a 1.0.0 -> 2.0.0"), "{output}");
+    assert!(output.contains("a 1.0.0 2.0.0"), "{output}");
     assert!(
         output.contains("1 package from an earlier check"),
         "{output}"
@@ -445,7 +471,7 @@ fn not_public_on_refresh_keeps_the_old_finding() {
     advance(&fixture, TTL);
     let (output, fetched) = launch_with(&fixture, |_, _| Err(FetchError::NotPublic));
     assert_eq!(fetched, ["a"]);
-    assert!(output.contains("a 1.0.0 -> 2.0.0"), "{output}");
+    assert!(output.contains("a 1.0.0 2.0.0"), "{output}");
     assert!(
         output.contains("1 package could not be fetched"),
         "{output}"
@@ -619,13 +645,13 @@ fn release_link_for_curated_and_unknown_packages() {
         }
     });
     for line in [
-        "MID   a 1.0.0 -> 2.0.0 | major release | https://github.com/o/a/releases/tag/2.0.0\n",
-        "MID   drizzle-orm 1.0.0 -> 2.0.0 | major release | released 2025-06-03 | https://github.com/drizzle-team/drizzle-orm/releases/tag/v2.0.0\n",
+        "MID a 1.0.0 2.0.0 • major release • release notes https://github.com/o/a/releases/tag/2.0.0\n",
+        "MID drizzle-orm 1.0.0 2.0.0 • major release • released 2025-06-03 https://github.com/drizzle-team/drizzle-orm/releases/tag/v2.0.0\n",
         "2 package versions checked on the npm registry | 2 official sources checked | ",
     ] {
         assert!(output.contains(line), "{line}: {output}");
     }
-    assert!(!output.contains("npmjs.com"), "{output}");
+    assert!(!output.contains("npmjs.com/package/a"), "{output}");
     assert_eq!(calls.sources, ["a"]);
     assert_eq!(
         calls.releases,
@@ -665,7 +691,7 @@ fn no_source_calls_without_a_fresh_finding() {
         &|_| feed_site(),
         &|_| page(&[]),
     );
-    assert!(output.contains("stale 1.0.0 -> 2.0.0"), "{output}");
+    assert!(output.contains("stale 1.0.0 2.0.0"), "{output}");
     assert_eq!(calls.packuments, ["gone", "same", "stale"]);
     assert_eq!((calls.sources, calls.releases), (vec![], vec![]));
     assert_eq!((calls.sites, calls.pages), (vec![], vec![]));
@@ -789,7 +815,7 @@ fn package_without_a_repository_is_counted() {
         "{output}"
     );
     assert!(
-        output.contains("https://www.npmjs.com/package/a"),
+        output.contains("Packages: https://www.npmjs.com/package/<name>"),
         "{output}"
     );
 }
@@ -861,7 +887,7 @@ fn unknown_package_goes_from_homepage_to_an_end_of_life_line() {
     let (output, calls) = launch_site(&fixture, "2.0.0", &|_| feed_site(), &|_| {
         page(&[("a 1.x end of life", "eol", None)])
     });
-    let line = "MID   a 1.0.0 -> 2.0.0 | major release | end of life notice: https://a.test/eol | https://www.npmjs.com/package/a\n";
+    let line = "MID a 1.0.0 2.0.0 • major release • end of life notice: https://a.test/eol\n";
     assert!(output.contains(line), "{output}");
     assert!(output.contains("1 official source checked"), "{output}");
     assert_eq!(
@@ -880,7 +906,7 @@ fn announcement_fills_the_link_before_which_the_notice_stands() {
             ("End of life for a v1", "eol", None),
         ])
     });
-    let line = "MID   a 1.0.0 -> 2.0.0 | major release | released 2025-06-03 | end of life notice: https://a.test/eol | https://a.test/two\n";
+    let line = "MID a 1.0.0 2.0.0 • major release • end of life notice: https://a.test/eol • released 2025-06-03 https://a.test/two\n";
     assert!(output.contains(line), "{output}");
 }
 
@@ -890,9 +916,9 @@ fn low_finding_with_a_notice_is_raised_and_sorted_first() {
     let (output, calls) = launch_site(&fixture, "1.0.1", &|_| feed_site(), &|_| {
         page(&[("b 1 is no longer maintained", "eol", None)])
     });
-    let raised = output.find("\nMID   b 1.0.0").expect("raised");
+    let raised = output.find("\nMID b 1.0.0").expect("raised");
     assert!(
-        raised < output.find("\nLOW   a 1.0.0").expect("low"),
+        raised < output.find("\nLOW a 1.0.0").expect("low"),
         "{output}"
     );
     // two packages, one site
@@ -939,7 +965,7 @@ fn deprecated_without_an_update_is_crawled_but_has_no_release_lookup() {
         &|_| page(&[("a 1 EOL", "eol", None)]),
     );
     assert!(
-        output.contains("deprecated | end of life notice: https://a.test/eol | "),
+        output.contains("• deprecated • end of life notice: https://a.test/eol"),
         "{output}"
     );
     assert!(calls.releases.is_empty());
@@ -1039,7 +1065,7 @@ fn has(output: &str, text: &str) {
     assert!(output.contains(text), "{text:?}: {output}");
 }
 
-const ADVISORY: &str = "Advisory: GHSA-1 | https://github.com/advisories/GHSA-1";
+const ADVISORY: &str = "• GHSA-1 high";
 
 fn scan_newer(fixture: &Fixture, osv: &Osv) -> (String, Asked) {
     launch_osv(fixture, osv, &|_, _| newer())
@@ -1058,8 +1084,7 @@ fn transitive_advisory_is_reported_with_its_place() {
     has(
         &output,
         &format!(
-            "\nHIGH  deep 1.0.0 | https://www.npmjs.com/package/deep\n      {ADVISORY} | high\n      \
-             Patched: 2.0.0 | breaking upgrade\n      Installed at: node_modules/deep\n"
+            "\nHIGH deep 1.0.0 - {ADVISORY} • fix: 2.0.0 (breaking) • installed at: node_modules/deep\n"
         ),
     );
     has(&output, "2 package versions checked for known advisories");
@@ -1173,10 +1198,7 @@ fn osv_failure_keeps_known_hits() {
     };
     let (output, asked) = scan_newer(&fixture, &osv);
     has(&output, ADVISORY);
-    has(
-        &output,
-        "Patched: 2.0.0 | breaking upgrade | may have other advisories",
-    );
+    has(&output, "fix: 2.0.0 (breaking, may have other advisories)");
     has(&output, "advisories of 1 package from an earlier check");
     assert!(asked.advisories.is_empty());
 }
@@ -1212,8 +1234,8 @@ fn missing_details_still_reported() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    has(&output, ADVISORY);
-    has(&output, "Patched version unknown | see the advisory");
+    has(&output, "• GHSA-1 severity unknown");
+    has(&output, "patch unknown");
     has(&output, "1 advisory without details");
     has(&output, "Next check: 15m");
 }
@@ -1227,10 +1249,7 @@ fn patched_version_is_rechecked() {
         ..CLEAN
     };
     let (output, asked) = scan_newer(&fixture, &osv);
-    has(
-        &output,
-        "Patched: 2.0.0 | breaking upgrade | has other advisories",
-    );
+    has(&output, "fix: 2.0.0 (breaking, has other advisories)");
     assert_eq!(asked.sent, ["a@1.0.0", "a@2.0.0"]);
 }
 
@@ -1244,11 +1263,8 @@ fn up_to_date_direct_package_with_advisory_is_reported() {
     };
     let (output, _) = launch_osv(&fixture, &osv, &|_, _| latest("1.0.0", false));
     has(&output, "[stack-check] 1 actionable finding\n");
-    has(
-        &output,
-        "\nHIGH  a 1.0.0 | https://www.npmjs.com/package/a\n",
-    );
-    has(&output, "No patched version published | see the advisory");
+    has(&output, "\nHIGH a 1.0.0 - ");
+    has(&output, "no patched version");
 }
 
 #[test]
@@ -1306,7 +1322,7 @@ fn osv_down_github_still_reports() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    has(&output, &format!("{ADVISORY} | high"));
+    has(&output, ADVISORY);
     has(&output, "1 package version checked for known advisories");
     has(&output, "1 package could not be checked for advisories");
     has(&output, "Next check: 15m");
@@ -1347,9 +1363,9 @@ fn github_only_advisory_is_added() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&added, &osv);
-    has(&output, "\nHIGH  a 1.0.0");
-    has(&output, "Advisory: GHSA-2 |");
-    has(&output, "Patched: 2.0.0");
+    has(&output, "\nHIGH a 1.0.0");
+    has(&output, "• GHSA-2 ");
+    has(&output, "fix: 2.0.0");
     assert!(
         !output.contains("GHSA-3") && !output.contains("GHSA-4"),
         "{output}"
@@ -1366,8 +1382,8 @@ fn github_only_advisory_is_added() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    has(&output, "May be affected, not confirmed: GHSA-5");
-    assert!(!output.contains("Patched: 2.0.0"), "{output}");
+    has(&output, "• GHSA-5 low unconfirmed");
+    assert!(!output.contains("fix: 2.0.0"), "{output}");
 }
 
 #[test]
@@ -1408,12 +1424,9 @@ fn same_advisory_from_both_sources_is_one() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    assert_eq!(output.matches("Advisory: ").count(), 1, "{output}");
-    has(
-        &output,
-        "Advisory: GHSA-1 (CVE-1) | https://github.com/advisories/GHSA-1 | critical, CVSS 3.1: 9.8\n",
-    );
-    has(&output, "\nHIGH  a 1.0.0");
+    assert_eq!(output.matches("• GHSA-").count(), 1, "{output}");
+    has(&output, "• GHSA-1 critical 9.8 • ");
+    has(&output, "\nHIGH a 1.0.0");
 }
 
 fn catalog(cves: &[&str]) -> Result<Kev, net::Error> {
@@ -1423,7 +1436,7 @@ fn catalog(cves: &[&str]) -> Result<Kev, net::Error> {
     })
 }
 
-const EXPLOITED: &str = "| known exploited (CISA KEV)";
+const EXPLOITED: &str = "exploited (KEV)";
 
 #[test]
 fn kev_marks_only_applicable_cves() {
@@ -1454,11 +1467,8 @@ fn kev_marks_only_applicable_cves() {
     let (output, asked) = scan_newer(&fixture, &osv);
     assert_eq!(asked.kev, 1);
     assert_eq!(output.matches(EXPLOITED).count(), 1, "{output}");
-    has(
-        &output,
-        &format!("GHSA-1 (CVE-1) | https://github.com/advisories/GHSA-1 | low {EXPLOITED}"),
-    );
-    has(&output, "\nHIGH  a 1.0.0");
+    has(&output, &format!("• GHSA-1 low {EXPLOITED}"));
+    has(&output, "\nHIGH a 1.0.0");
 }
 
 #[test]
@@ -1471,7 +1481,7 @@ fn kev_not_asked_without_a_cve() {
     };
     let (output, asked) = scan_newer(&fixture, &osv);
     assert_eq!(asked.kev, 0);
-    assert!(!output.contains("known exploited"), "{output}");
+    assert!(!output.contains("(KEV)"), "{output}");
 }
 
 #[test]
@@ -1616,11 +1626,14 @@ fn exploited_advisory_is_printed_first() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    let first = output.lines().find(|line| line.contains("Advisory: "));
+    let first = output.split("• ").find(|part| part.starts_with("GHSA-"));
     assert!(
-        first.is_some_and(|line| line.contains("GHSA-6")),
+        first.is_some_and(|part| part.starts_with("GHSA-6 ")),
         "{output}"
     );
+    for n in 1..=6 {
+        has(&output, &format!("• GHSA-{n} "));
+    }
 }
 
 /// The fix line when 2.0.0 and 3.0.0 answer with these ids, whole or not.
@@ -1658,23 +1671,26 @@ fn fix_among(name: &str, two: (&[&str], bool), three: (&[&str], bool)) -> String
         })
     };
     let (output, _) = launch_osv(&fixture, &osv, &packument);
-    let line = output.lines().find(|line| line.contains("Patched"));
-    line.unwrap_or_default().trim().to_owned()
+    let fix = output
+        .split(['•', '\n'])
+        .map(str::trim)
+        .find(|part| part.starts_with("fix: ") || part.starts_with("patch"));
+    fix.unwrap_or_default().to_owned()
 }
 
 #[test]
 fn fix_without_a_clean_candidate() {
     assert_eq!(
         fix_among("fix-unanswered", (&["GHSA-2"], true), (&[], false)),
-        "Patched: 3.0.0 | breaking upgrade | may have other advisories"
+        "fix: 3.0.0 (breaking, may have other advisories)"
     );
     assert_eq!(
         fix_among("fix-other", (&["MAL-1"], true), (&["GHSA-2"], true)),
-        "Patched: 3.0.0 | breaking upgrade | has other advisories"
+        "fix: 3.0.0 (breaking, has other advisories)"
     );
     assert_eq!(
         fix_among("fix-malware", (&["MAL-1"], true), (&["MAL-2"], false)),
-        "Patched version unknown | see the advisory"
+        "patch unknown"
     );
 }
 
@@ -1756,7 +1772,7 @@ fn yarn1_project_is_checked() {
     let fixture = fixture("yarn1", &["a"]);
     replace_lock(&fixture, "yarn.lock", &yarn_v1("1.0.0"));
     let (output, fetched) = launch(&fixture);
-    assert!(output.contains("a 1.0.0 -> 2.0.0"), "{output}");
+    assert!(output.contains("a 1.0.0 2.0.0"), "{output}");
     assert_eq!(fetched, ["a"]);
 }
 
@@ -1837,7 +1853,7 @@ fn ignored_package_is_hidden_and_counted() {
     fixture.config.ignore = ["a".to_owned()].into();
     let (output, _) = launch(&fixture);
     has(&output, "1 actionable finding\n");
-    has(&output, "b 1.0.0 -> 2.0.0");
+    has(&output, "b 1.0.0 2.0.0");
     has(&output, "\n1 hidden by settings\n");
     assert!(!output.contains("a 1.0.0"), "{output}");
 }
@@ -1853,7 +1869,7 @@ fn ignore_never_hides_an_advisory() {
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
-    has(&output, "a 1.0.0 -> 2.0.0");
+    has(&output, "a 1.0.0 2.0.0");
     has(&output, ADVISORY);
     assert!(!output.contains("hidden by settings"), "{output}");
 }
@@ -1902,7 +1918,7 @@ fn prereleases_are_offered_only_when_asked() {
     has(&output, "No known actionable findings");
     fixture.config.prereleases = true;
     advance(&fixture, TTL);
-    has(&launch_with(&fixture, pre).0, "a 1.0.0 -> 2.0.0-rc.1");
+    has(&launch_with(&fixture, pre).0, "a 1.0.0 2.0.0-rc.1");
 }
 
 #[test]
@@ -1924,7 +1940,7 @@ fn npm_registry_unlocks_pnpm() {
     fixture.env.retain(|(key, _)| key != "npm_execpath");
     let (output, fetched) = launch(&fixture);
     assert_eq!(fetched, ["a"]);
-    has(&output, "a 1.0.0 -> 2.0.0");
+    has(&output, "a 1.0.0 2.0.0");
 }
 
 #[test]
@@ -1989,7 +2005,7 @@ fn manual(fixture: &Fixture, mode: Mode, osv: &Osv) -> (Result<String, String>, 
 }
 
 fn status(fixture: &Fixture) -> String {
-    scan::status(&fixture.project, &fixture.env, fixture.clock.get()).unwrap()
+    flat(scan::status(&fixture.project, &fixture.env, fixture.clock.get()).unwrap())
 }
 
 fn listed(fixture: &Fixture) -> String {
@@ -2004,7 +2020,7 @@ const NONE: &str = "No check has run yet.\n";
 fn check_repeats_the_saved_report_while_fresh() {
     let fixture = fixture("check-fresh", &["a"]);
     let (first, _, _) = manual(&fixture, CHECK, &CLEAN);
-    has(first.as_ref().unwrap(), "a 1.0.0 -> 2.0.0");
+    has(first.as_ref().unwrap(), "a 1.0.0 2.0.0");
     let (again, calls, asked) = manual(&fixture, CHECK, &CLEAN);
     assert_eq!((again, calls), (first, Calls::default()));
     assert!(asked.sent.is_empty());
@@ -2193,7 +2209,7 @@ fn a_manual_scan_of_an_npm_lockfile_needs_npm() {
         assert_eq!(calls, Calls::default());
         assert_eq!(asked.sent, Vec::<String>::new());
     }
-    let status = scan::status(&fixture.project, &fixture.env, START).unwrap();
+    let status = flat(scan::status(&fixture.project, &fixture.env, START).unwrap());
     assert!(status.starts_with(&saved), "{status}");
 }
 
