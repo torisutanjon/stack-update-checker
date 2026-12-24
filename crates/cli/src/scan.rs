@@ -11,7 +11,7 @@ use crate::pages::{self, Page};
 use crate::privacy::{self, NpmName, Privacy, PublicName, Registries};
 use crate::registry::{FetchError, Packument};
 use crate::releases::{self, Releases};
-use crate::report::{Finding, Report, Urgency, count, describe};
+use crate::report::{Finding, Report, Urgency, count, describe, width};
 use crate::security;
 use crate::sources::{self, Site, Sources};
 use crate::version::{Change, assess};
@@ -86,6 +86,7 @@ pub fn run(
         return Ok(String::new());
     }
     let color = color && config.colors;
+    let width = width(env);
     let cwd = dir;
     let (dir, mut cache) = open(dir, env)?;
     let dir = dir.as_path();
@@ -105,7 +106,7 @@ pub fn run(
             .map_err(|_| NO_CACHE.to_owned())?;
         let inventory = discover()?;
         let mut report = check(&inventory, &registries, &cache, &now, &fetch, config, true);
-        return Ok(report.render(color));
+        return Ok(report.render(color, width));
     }
     let lock = match cache.start(&fingerprint, now(), force) {
         Start::Fresh => {
@@ -132,10 +133,14 @@ pub fn run(
     let inventory = discover()?;
     let mut report = check(&inventory, &registries, &cache, &now, &fetch, config, false);
     report.hide(config.minimum, &config.ignore);
-    let text = report.render(false);
+    let text = report.render(false, width);
     // unsaved state only means the next launch scans again
     let _ = cache.finish(lock, &fingerprint, now(), report.retry, &text);
-    Ok(if color { report.render(true) } else { text })
+    Ok(if color {
+        report.render(true, width)
+    } else {
+        text
+    })
 }
 
 /// The saved report and its age. No network.
