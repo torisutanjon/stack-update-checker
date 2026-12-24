@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod config;
 pub mod github;
 pub mod kev;
 mod lockfiles;
