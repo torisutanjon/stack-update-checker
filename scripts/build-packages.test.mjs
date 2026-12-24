@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -33,4 +33,6 @@ test('packs every platform with notices and an executable binary', { skip: proce
   const linux = list(tarballs.find((file) => file.includes('linux-x64')));
   assert.match(linux, /^-rwxr-xr-x.* package\/stack-check-scan$/m);
   assert.match(linux, /^-rw-r--r--.* package\/THIRD-PARTY-NOTICES$/m);
+  const licensed = existsSync(new URL('../LICENSE', import.meta.url));
+  for (const file of tarballs) assert.equal(/^-rw-r--r--.* package\/LICENSE$/m.test(list(file)), licensed, file);
 });

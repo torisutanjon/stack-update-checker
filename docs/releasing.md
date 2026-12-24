@@ -4,6 +4,8 @@
 
 ## Before any release
 
+Prerequisite: a `gh` with `gh attestation`; update first.
+
 1. Choose a license: add `LICENSE`, and set `license` in `packages/npm/package.json`.
 2. In the same file, remove `private` and set `"repository": { "type": "git", "url": "git+https://github.com/torisutanjon/stack-update-checker.git" }`.
 3. Set the same version there and in `crates/cli/Cargo.toml`, then run `cargo build` so `Cargo.lock` follows, and commit.
@@ -21,7 +23,9 @@ Trusted publishing is configured per package, and `npm trust` needs the package 
 
 ## Set up trusted publishing
 
-1. For each of the seven packages:
+1. GitHub, Settings, Environments: create `npm`, add yourself as a required reviewer, and limit deployment to `v*` tags.
+2. GitHub, Settings, Rules: add a tag ruleset for `v*` that restricts creation, update and deletion to you.
+3. Only then, for each of the seven packages:
 
    ```sh
    for pkg in stack-update-checker stack-update-checker-{linux,darwin,win32}-{x64,arm64}; do
@@ -30,9 +34,8 @@ Trusted publishing is configured per package, and `npm trust` needs the package 
    ```
 
    Do not add `--allow-publish`: the workflow may only stage.
-2. GitHub, Settings, Environments: create `npm`, add yourself as a required reviewer, and limit deployment to `v*` tags.
-3. GitHub, Settings, Rules: add a tag ruleset for `v*` that restricts creation, update and deletion to you.
-4. Set the repository variable `NPM_RELEASE` to `true`.
+4. On npmjs.com, set all seven packages to "Require two-factor authentication and disallow tokens".
+5. Set the repository variable `NPM_RELEASE` to `true`.
 
 No npm token is stored anywhere. Do not create one.
 
@@ -51,11 +54,15 @@ No npm token is stored anywhere. Do not create one.
 npm install stack-update-checker@<version> && npm audit signatures
 
 # for each tarball from the release
-gh attestation verify <file>.tgz --repo torisutanjon/stack-update-checker
-gh attestation verify <file>.tgz --repo torisutanjon/stack-update-checker --predicate-type https://cyclonedx.org/bom
+gh attestation verify <file>.tgz --repo torisutanjon/stack-update-checker --signer-workflow torisutanjon/stack-update-checker/.github/workflows/release.yml --source-ref refs/tags/v<version>
+gh attestation verify <file>.tgz --repo torisutanjon/stack-update-checker --predicate-type https://cyclonedx.org/bom --signer-workflow torisutanjon/stack-update-checker/.github/workflows/release.yml --source-ref refs/tags/v<version>
 ```
 
 The hand-published first version has GitHub attestations but no npm provenance.
+
+## A runner was not acquired
+
+If a runner was not acquired, re-run failed jobs.
 
 ## Only some packages staged
 
