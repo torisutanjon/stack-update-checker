@@ -16,6 +16,11 @@ impl NpmName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str) -> NpmName {
+        NpmName(name.to_owned())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
