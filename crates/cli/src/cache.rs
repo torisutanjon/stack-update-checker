@@ -1,6 +1,6 @@
 //! Six-hour cache: decides offline whether a scan is due.
 
-use crate::npm::{self, OTHER_LOCKFILES, ReadError};
+use crate::npm::{self, LOCKFILES, ReadError};
 use crate::privacy::{NpmName, Registries};
 use crate::registry::Packument;
 use aws_lc_rs::digest::{Context, Digest, SHA256};
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 pub const TTL: u64 = 6 * 60 * 60;
 pub const COOLDOWN: u64 = 15 * 60;
-const SCHEMA: u32 = 6;
+const SCHEMA: u32 = 7;
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
@@ -75,12 +75,10 @@ pub fn fingerprint(dir: &Path, registries: &Registries) -> String {
     ] {
         feed(&mut context, part.as_bytes());
     }
-    for file in [
-        "package.json",
-        "npm-shrinkwrap.json",
-        "package-lock.json",
-        "node_modules/.package-lock.json",
-    ] {
+    for file in ["package.json", "node_modules/.package-lock.json"]
+        .into_iter()
+        .chain(LOCKFILES)
+    {
         match npm::read(&dir.join(file)) {
             Ok(bytes) => {
                 context.update(&[1]);
@@ -89,9 +87,6 @@ pub fn fingerprint(dir: &Path, registries: &Registries) -> String {
             Err(ReadError::Missing) => context.update(&[0]),
             Err(_) => context.update(&[2]),
         }
-    }
-    for file in OTHER_LOCKFILES {
-        context.update(&[u8::from(dir.join(file).exists())]);
     }
     hex(context.finish())
 }
@@ -402,7 +397,7 @@ mod tests {
         for folder in ["projects", "packages"] {
             let path = record(&cache, folder);
             let good = fs::read_to_string(&path).unwrap();
-            let old = good.replacen("\"schema\":6", "\"schema\":1", 1);
+            let old = good.replacen(&format!("\"schema\":{SCHEMA}"), "\"schema\":1", 1);
             assert_ne!(old, good);
             for bad in [old.as_str(), "{"] {
                 fs::write(&path, bad).unwrap();

@@ -312,11 +312,11 @@ impl Report {
 
 pub fn describe(gap: &Gap) -> String {
     match gap {
-        Gap::LockfileMissing => "no npm lockfile".to_owned(),
-        Gap::LockfileUnusable(_) => "npm lockfile could not be used".to_owned(),
+        Gap::LockfileMissing => "no lockfile".to_owned(),
+        Gap::LockfileUnusable(_) => "lockfile could not be used".to_owned(),
         Gap::LockfileVersionUnsupported => "lockfile version not supported".to_owned(),
         Gap::OtherLockfile(file) => format!("{file} not read"),
-        Gap::Workspaces => "workspaces not supported".to_owned(),
+        Gap::Workspaces => "workspace packages not read".to_owned(),
         Gap::Drift(names) => format!(
             "package.json and lockfile disagree on {}",
             count(names.len(), "package")

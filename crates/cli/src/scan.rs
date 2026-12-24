@@ -53,6 +53,9 @@ pub fn run(
     now: impl Fn() -> u64,
     fetch: impl Fetch,
 ) -> String {
+    // a workspace member shares the lockfile and settings of its root
+    let dir = npm::root(dir);
+    let dir = dir.as_path();
     let Some(cache) = cache::root(env).and_then(|root| Cache::new(root, dir).ok()) else {
         return NO_CACHE.to_owned();
     };

@@ -1715,3 +1715,59 @@ fn github_limit_on_a_later_page_pauses_and_is_not_stored() {
     let (_, asked) = scan_newer(&fixture, &CLEAN);
     assert_eq!(asked.github, ["a@1.0.0"]);
 }
+
+fn replace_lock(fixture: &Fixture, file: &str, contents: &str) {
+    fs::remove_file(fixture.project.join("package-lock.json")).unwrap();
+    fs::write(fixture.project.join(file), contents).unwrap();
+}
+
+fn yarn_v1(version: &str) -> String {
+    format!(
+        "# yarn lockfile v1\n\na@^1.0.0:\n  version \"{version}\"\n  resolved \"https://registry.yarnpkg.com/a/-/a-{version}.tgz\"\n"
+    )
+}
+
+#[test]
+fn yarn1_project_is_checked() {
+    let fixture = fixture("yarn1", &["a"]);
+    replace_lock(&fixture, "yarn.lock", &yarn_v1("1.0.0"));
+    let (output, fetched) = launch(&fixture);
+    assert!(output.contains("a 1.0.0 -> 2.0.0"), "{output}");
+    assert_eq!(fetched, ["a"]);
+}
+
+#[test]
+fn changing_yarn_lock_rescans() {
+    let fixture = fixture("yarn-change", &["a"]);
+    replace_lock(&fixture, "yarn.lock", &yarn_v1("1.0.0"));
+    launch(&fixture);
+    assert_eq!(launch(&fixture), (String::new(), vec![]));
+    let changed = yarn_v1("1.0.0") + "\n";
+    fs::write(fixture.project.join("yarn.lock"), changed).unwrap();
+    assert!(!launch(&fixture).0.is_empty());
+}
+
+#[test]
+fn pnpm_project_sends_nothing() {
+    let fixture = fixture("pnpm", &["a"]);
+    replace_lock(
+        &fixture,
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n",
+    );
+    let (output, calls, asked) = launch_fake(
+        &fixture,
+        &CLEAN,
+        &|_, _| newer(),
+        &|_| Ok(Sources::default()),
+        &|_| Ok(Releases::default()),
+        &|_| Ok(Site::default()),
+        &|_| Ok(Page::default()),
+    );
+    assert!(output.starts_with("[stack-check] "), "{output}");
+    assert_eq!(calls, Calls::default());
+    assert_eq!(
+        (asked.public, asked.sent, asked.github),
+        (vec![], vec![], vec![])
+    );
+}

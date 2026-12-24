@@ -45,7 +45,7 @@ A crawled page or feed is cut at 512 KiB. At most 1 feed and 2 pages are read pe
 | `Crawl-delay` | Not in the RFC. github.com sets 1 s: honour it |
 | github.com | Disallows `/*.atom$` and `/*/raw/`: use REST there |
 
-## C. Privacy classes (npm lockfile)
+## C. Privacy classes (lockfile)
 
 First match wins.
 
@@ -66,7 +66,8 @@ First match wins.
 - Scoped-name proof: a packument already fetched, or `GET /-/package/{name}/dist-tags` without credentials. 200 with at least one tag: public. 401/404: private. Anything else (403 too) is no answer: nothing is sent, and it is asked again. At most 50 names are asked per scan; an answer is kept 30 days.
 - Only **public** goes to every provider. Private and unknown are skipped and counted; no names are sent.
 - A `registry.npmjs.org` lockfile URL alone proves nothing: npm reads it as the configured registry.
-- pnpm, Yarn, Bun: unknown until parsers exist.
+- Yarn 1 and Bun name the download host: the exact public tarball is public unless any package manager's config names another registry (then unknown).
+- Yarn 2+ and pnpm name no host for registry packages: unknown, so nothing is sent. A pnpm `tarball` on `registry.npmjs.org` counts as named.
 - A scoped registry given only on the npm command line (`--@scope:registry=`) is not exported to scripts and cannot be detected.
 - Version comparison does not consider `engines`.
 
