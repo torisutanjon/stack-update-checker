@@ -14,8 +14,24 @@ use std::time::Duration;
 
 pub const TTL: u64 = 6 * 60 * 60;
 pub const COOLDOWN: u64 = 15 * 60;
-const SCHEMA: u32 = 7;
+const SCHEMA: u32 = 8;
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Every folder of records; `locks` is not one.
+const FOLDERS: [&str; 13] = [
+    "projects",
+    "packages",
+    "sources",
+    "sites",
+    "releases",
+    "pages",
+    "hosts",
+    "public",
+    "hits",
+    "advisories",
+    "github",
+    "chunks",
+    "kev",
+];
 
 #[derive(Serialize, Deserialize)]
 struct Project {
@@ -23,6 +39,8 @@ struct Project {
     fingerprint: String,
     at: u64,
     retry: Option<u64>, // None: complete. Some: seconds to wait before the next try
+    text: Option<String>, // the last report, as printed without colors
+    text_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +65,7 @@ pub struct Cache {
     project: String,
     pub ttl: u64,       // how long fetched records stay fresh
     pub workers: usize, // fetches at once
+    pub force: bool,    // only records that cannot change are still fresh
 }
 
 pub fn root(env: &[(OsString, OsString)]) -> Option<PathBuf> {
@@ -126,11 +145,14 @@ impl Cache {
             project: sha256(dir.as_os_str().as_encoded_bytes()),
             ttl: TTL,
             workers: 8,
+            force: false,
         })
     }
 
-    pub fn start(&self, fingerprint: &str, now: u64) -> Start {
-        if let Some(state) = self.state(fingerprint, now) {
+    /// `force`: scan even if the last one is still fresh or cooling down. The lock still holds.
+    pub fn start(&self, fingerprint: &str, now: u64, force: bool) -> Start {
+        let state = || (!force).then(|| self.state(fingerprint, now)).flatten();
+        if let Some(state) = state() {
             return state;
         }
         let locks = self.root.join("locks");
@@ -150,15 +172,20 @@ impl Cache {
             Err(TryLockError::Error(_)) => return Start::Unavailable,
         }
         // another process may just have finished
-        if let Some(state) = self.state(fingerprint, now) {
+        if let Some(state) = state() {
             return state;
         }
         // at 0 is never fresh: only proves the result can be saved, before any request
+        let (text_at, text) = self
+            .saved()
+            .map_or((0, None), |(at, text)| (at, Some(text)));
         let probe = Project {
             schema: SCHEMA,
             fingerprint: fingerprint.to_owned(),
             at: 0,
             retry: Some(0),
+            text,
+            text_at,
         };
         if write(&self.project_path(), &probe).is_err() {
             return Start::Unavailable;
@@ -179,6 +206,30 @@ impl Cache {
         }
     }
 
+    /// The last report of this project, whatever has changed since.
+    pub fn saved(&self) -> Option<(u64, String)> {
+        let record: Project = load(&self.project_path())?;
+        (record.schema == SCHEMA).then_some(())?;
+        Some((record.text_at, record.text?))
+    }
+
+    /// Is a record made at `at` still good enough not to be fetched again?
+    pub fn fresh(&self, at: u64, now: u64, ttl: u64) -> bool {
+        // u64::MAX: keyed by its own revision, so it cannot change
+        (!self.force || ttl == u64::MAX) && young(at, now, ttl)
+    }
+
+    /// Removes every record. Locks stay, and so does the GitHub pause in `hosts`.
+    pub fn clear(&self) -> io::Result<()> {
+        for folder in FOLDERS.into_iter().filter(|&folder| folder != "hosts") {
+            match fs::remove_dir_all(self.root.join(folder)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// `fingerprint` must be the one taken before the inventory was read.
     pub fn finish(
         &self,
@@ -186,30 +237,19 @@ impl Cache {
         fingerprint: &str,
         now: u64,
         retry: Option<u64>,
+        text: &str,
     ) -> io::Result<()> {
         let record = Project {
             schema: SCHEMA,
             fingerprint: fingerprint.to_owned(),
             at: now,
             retry,
+            text: Some(text.to_owned()),
+            text_at: now,
         };
         write(&self.project_path(), &record)?;
         // ponytail: eviction is by age only, no size cap; add one if the cache grows too large
-        for folder in [
-            "projects",
-            "packages",
-            "sources",
-            "sites",
-            "releases",
-            "pages",
-            "hosts",
-            "public",
-            "hits",
-            "advisories",
-            "github",
-            "chunks",
-            "kev",
-        ] {
+        for folder in FOLDERS {
             evict(&self.root.join(folder));
         }
         drop(lock);
@@ -324,7 +364,7 @@ mod tests {
     }
 
     fn scan(cache: &Cache, fingerprint: &str, now: u64) -> File {
-        match cache.start(fingerprint, now) {
+        match cache.start(fingerprint, now, false) {
             Start::Scan(lock) => lock,
             other => panic!("{other:?}"),
         }
@@ -332,7 +372,7 @@ mod tests {
 
     fn done(cache: &Cache, fingerprint: &str, at: u64, retry: Option<u64>) {
         let lock = scan(cache, fingerprint, at);
-        cache.finish(lock, fingerprint, at, retry).unwrap();
+        cache.finish(lock, fingerprint, at, retry, "").unwrap();
     }
 
     fn packument() -> Packument {
@@ -358,9 +398,12 @@ mod tests {
     fn ttl_boundary() {
         let (_, cache) = setup("ttl");
         done(&cache, "f", NOW, None);
-        assert!(matches!(cache.start("f", NOW + TTL - 1), Start::Fresh));
-        assert!(matches!(cache.start("f", NOW + TTL), Start::Scan(_)));
-        assert!(matches!(cache.start("f", NOW - 1), Start::Scan(_)));
+        assert!(matches!(
+            cache.start("f", NOW + TTL - 1, false),
+            Start::Fresh
+        ));
+        assert!(matches!(cache.start("f", NOW + TTL, false), Start::Scan(_)));
+        assert!(matches!(cache.start("f", NOW - 1, false), Start::Scan(_)));
     }
 
     #[test]
@@ -368,28 +411,37 @@ mod tests {
         let (_, cache) = setup("cooldown");
         done(&cache, "f", NOW, Some(COOLDOWN));
         assert!(matches!(
-            cache.start("f", NOW + COOLDOWN - 1),
+            cache.start("f", NOW + COOLDOWN - 1, false),
             Start::Cooldown(1)
         ));
-        assert!(matches!(cache.start("f", NOW + COOLDOWN), Start::Scan(_)));
-        assert!(matches!(cache.start("g", NOW), Start::Scan(_)));
+        assert!(matches!(
+            cache.start("f", NOW + COOLDOWN, false),
+            Start::Scan(_)
+        ));
+        assert!(matches!(cache.start("g", NOW, false), Start::Scan(_)));
     }
 
     #[test]
     fn long_retry_is_respected() {
         let (_, cache) = setup("retry");
         done(&cache, "f", NOW, Some(7200));
-        assert!(matches!(cache.start("f", NOW + 7199), Start::Cooldown(1)));
-        assert!(matches!(cache.start("f", NOW + 7200), Start::Scan(_)));
+        assert!(matches!(
+            cache.start("f", NOW + 7199, false),
+            Start::Cooldown(1)
+        ));
+        assert!(matches!(
+            cache.start("f", NOW + 7200, false),
+            Start::Scan(_)
+        ));
     }
 
     #[test]
     fn second_start_is_busy() {
         let (_, cache) = setup("busy");
         let lock = scan(&cache, "f", NOW);
-        assert!(matches!(cache.start("f", NOW), Start::Busy));
+        assert!(matches!(cache.start("f", NOW, false), Start::Busy));
         drop(lock);
-        assert!(matches!(cache.start("f", NOW), Start::Scan(_)));
+        assert!(matches!(cache.start("f", NOW, false), Start::Scan(_)));
     }
 
     #[test]
@@ -406,7 +458,10 @@ mod tests {
             for bad in [old.as_str(), "{"] {
                 fs::write(&path, bad).unwrap();
                 if folder == "projects" {
-                    assert!(matches!(cache.start("f", NOW), Start::Scan(_)), "{bad}");
+                    assert!(
+                        matches!(cache.start("f", NOW, false), Start::Scan(_)),
+                        "{bad}"
+                    );
                 } else {
                     assert_eq!(cache.packument(&name), None, "{bad}");
                 }
@@ -455,8 +510,8 @@ mod tests {
         let before = take();
         let lock = scan(&cache, &before, NOW);
         fs::write(project.join("package.json"), "{}").unwrap();
-        cache.finish(lock, &before, NOW, None).unwrap();
-        assert!(matches!(cache.start(&take(), NOW), Start::Scan(_)));
+        cache.finish(lock, &before, NOW, None, "").unwrap();
+        assert!(matches!(cache.start(&take(), NOW, false), Start::Scan(_)));
     }
 
     #[test]
@@ -486,7 +541,7 @@ mod tests {
         assert!(!dir.join("cache").exists());
         done(&cache, "f", NOW, None);
         fs::remove_dir_all(cache.root.join("locks")).unwrap();
-        assert!(matches!(cache.start("f", NOW), Start::Fresh));
+        assert!(matches!(cache.start("f", NOW, false), Start::Fresh));
         assert!(!cache.root.join("locks").exists());
     }
 
@@ -495,7 +550,7 @@ mod tests {
         let (_, cache) = setup("unwritable");
         fs::create_dir_all(&cache.root).unwrap();
         fs::write(cache.root.join("projects"), "").unwrap();
-        assert!(matches!(cache.start("f", NOW), Start::Unavailable));
+        assert!(matches!(cache.start("f", NOW, false), Start::Unavailable));
     }
 
     #[test]
@@ -530,6 +585,21 @@ mod tests {
         for (path, kept) in files {
             assert_eq!(path.exists(), kept, "{}", path.display());
         }
+    }
+
+    #[test]
+    fn cache_clear_keeps_locks_and_hosts() {
+        let (_, cache) = setup("clear");
+        done(&cache, "f", NOW, None);
+        for folder in ["hosts", "packages"] {
+            cache.put(folder, "a", &1u8, NOW).unwrap();
+        }
+        cache.clear().unwrap();
+        assert_eq!(cache.get::<u8>("hosts", "a"), Some((NOW, 1)));
+        assert_eq!(cache.get::<u8>("packages", "a"), None);
+        assert!(!cache.root.join("projects").exists());
+        assert!(cache.root.join("locks").exists());
+        cache.clear().unwrap();
     }
 
     #[test]

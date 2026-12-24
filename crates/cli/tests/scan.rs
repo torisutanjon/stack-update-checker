@@ -1,16 +1,17 @@
 use semver::Version;
-use stack_check_scan::cache::{COOLDOWN, TTL};
+use stack_check_scan::cache::{self, COOLDOWN, Cache, Start, TTL};
 use stack_check_scan::config::Config;
 use stack_check_scan::github;
 use stack_check_scan::kev::Kev;
 use stack_check_scan::net;
 use stack_check_scan::osv::{Advisory, Affected, Found, Op, Range, Severity};
 use stack_check_scan::pages::{Item, Page};
+use stack_check_scan::privacy::Registries;
 use stack_check_scan::privacy::{NpmName, PublicName};
 use stack_check_scan::registry::{FetchError, Packument};
 use stack_check_scan::releases::{Release, Releases};
 use stack_check_scan::report::Urgency;
-use stack_check_scan::scan::{Fetch, run};
+use stack_check_scan::scan::{self, Fetch, Mode, run};
 use stack_check_scan::sources::{Site, Sources};
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -270,6 +271,23 @@ fn launch_fake(
     site: SiteAnswer,
     page: PageAnswer,
 ) -> (String, Calls, Asked) {
+    let auto = Mode::Auto;
+    let (output, calls, asked) =
+        launch_mode(fixture, auto, osv, packument, sources, releases, site, page);
+    (output.unwrap_or_else(|error| error), calls, asked)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_mode(
+    fixture: &Fixture,
+    mode: Mode,
+    osv: &Osv,
+    packument: PackumentAnswer,
+    sources: SourcesAnswer,
+    releases: ReleasesAnswer,
+    site: SiteAnswer,
+    page: PageAnswer,
+) -> (Result<String, String>, Calls, Asked) {
     let calls = Mutex::new(Calls::default());
     let asked = Mutex::new(Asked::default());
     let fake = Fake {
@@ -285,6 +303,7 @@ fn launch_fake(
     let output = run(
         &fixture.project,
         &fixture.env,
+        mode,
         &fixture.config,
         false,
         || fixture.clock.get(),
@@ -1953,4 +1972,147 @@ fn invalid_settings_are_one_gap_line() {
     let mut fixture = fixture("config-invalid", &["a"]);
     fixture.config.invalid = 2;
     has(&launch(&fixture).0, "; 2 invalid settings ignored.");
+}
+
+/// One launch in `mode` with a newer version, a known repository and no advisories.
+fn manual(fixture: &Fixture, mode: Mode, osv: &Osv) -> (Result<String, String>, Calls, Asked) {
+    launch_mode(
+        fixture,
+        mode,
+        osv,
+        &|_, _| newer(),
+        &|name| found(name),
+        &|_| released("v2.0.0", None),
+        &|_| Ok(Site::default()),
+        &|_| Ok(Page::default()),
+    )
+}
+
+fn status(fixture: &Fixture) -> String {
+    scan::status(&fixture.project, &fixture.env, fixture.clock.get()).unwrap()
+}
+
+fn listed(fixture: &Fixture) -> String {
+    scan::sources(&fixture.project, &fixture.env, &fixture.config).unwrap()
+}
+
+const CHECK: Mode = Mode::Check { force: false };
+const FORCE: Mode = Mode::Check { force: true };
+const NONE: &str = "No check has run yet.\n";
+
+#[test]
+fn check_repeats_the_saved_report_while_fresh() {
+    let fixture = fixture("check-fresh", &["a"]);
+    let (first, _, _) = manual(&fixture, CHECK, &CLEAN);
+    has(first.as_ref().unwrap(), "a 1.0.0 -> 2.0.0");
+    let (again, calls, asked) = manual(&fixture, CHECK, &CLEAN);
+    assert_eq!((again, calls), (first, Calls::default()));
+    assert!(asked.sent.is_empty());
+}
+
+#[test]
+fn silent_off_repeats_the_saved_report() {
+    let mut fixture = fixture("silent-off", &["a"]);
+    fixture.config.silent = false;
+    let (first, _) = launch(&fixture);
+    assert_eq!(launch(&fixture), (first, vec![]));
+}
+
+#[test]
+fn check_says_when_another_one_is_running() {
+    let fixture = fixture("check-busy", &["a"]);
+    let root = cache::root(&fixture.env).unwrap();
+    let cache = Cache::new(root, &fixture.project).unwrap();
+    let registries = Registries::load(&fixture.project, fixture.env.clone(), false);
+    let fingerprint = cache::fingerprint(&fixture.project, &registries);
+    let Start::Scan(_lock) = cache.start(&fingerprint, START, false) else {
+        panic!("no lock");
+    };
+    let (output, calls, _) = manual(&fixture, FORCE, &CLEAN);
+    assert_eq!(
+        output,
+        Err("[stack-check] Another check is running.\n".to_owned())
+    );
+    assert_eq!(calls, Calls::default());
+}
+
+#[test]
+fn force_refetches_but_respects_the_github_pause() {
+    let fixture = fixture("force", &["a"]);
+    assert!(manual(&fixture, CHECK, &CLEAN).0.is_ok());
+    let (_, calls, asked) = manual(&fixture, FORCE, &CLEAN);
+    assert_eq!(calls.packuments, ["a"]);
+    assert_eq!(calls.releases.len(), 1);
+    assert_eq!(asked.github, ["a@1.0.0"]);
+    let limited = Osv {
+        github: &|_| Err(net::Error::RateLimited(3600)),
+        ..CLEAN
+    };
+    assert!(manual(&fixture, FORCE, &limited).0.is_ok());
+    let (output, calls, asked) = manual(&fixture, FORCE, &CLEAN);
+    assert!(output.is_ok());
+    assert_eq!(calls.packuments, ["a"]);
+    assert!(calls.releases.is_empty() && asked.github.is_empty());
+}
+
+#[test]
+fn status_survives_an_interrupted_scan() {
+    let fixture = fixture("status", &["a"]);
+    assert_eq!(status(&fixture), NONE);
+    let (report, _) = launch(&fixture);
+    advance(&fixture, 60 * 60);
+    let expected = format!("{report}Checked 1h ago.\n");
+    assert_eq!(status(&fixture), expected);
+    // the next scan starts and never finishes
+    fs::write(fixture.project.join("package.json"), "{").unwrap();
+    let (output, _, _) = manual(&fixture, CHECK, &CLEAN);
+    assert!(output.is_err(), "{output:?}");
+    assert_eq!(status(&fixture), expected);
+}
+
+#[test]
+fn status_and_sources_make_no_requests() {
+    let fixture = fixture("sources", &["a", "secret"]);
+    write(
+        &fixture,
+        &[
+            ("a", Some(tarball("a"))),
+            ("secret", Some("https://npm.corp.example/x.tgz".into())),
+        ],
+        &[],
+    );
+    // neither takes a `Fetch`, so there is nothing they could ask
+    assert_eq!(status(&fixture), NONE);
+    let output = listed(&fixture);
+    has(&output, "a | not looked up yet\n");
+    has(
+        &output,
+        "1 private or unknown-origin package not looked up\n",
+    );
+    assert!(!output.contains("secret"), "{output}");
+    assert!(manual(&fixture, CHECK, &CLEAN).0.is_ok());
+    has(
+        &listed(&fixture),
+        &format!("a | repository: {}\n", repo("a")),
+    );
+}
+
+#[test]
+fn security_does_not_mark_the_project_checked() {
+    let fixture = fixture("security", &["a", "b"]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    let (output, calls, _) = manual(&fixture, Mode::Security, &osv);
+    let output = output.unwrap();
+    has(&output, "1 actionable finding\n");
+    has(&output, ADVISORY);
+    assert!(!output.contains("b 1.0.0"), "{output}");
+    assert!(!output.contains("Next check"), "{output}");
+    assert_eq!(calls.packuments, ["a"]);
+    assert!(calls.sources.is_empty() && calls.releases.is_empty());
+    assert_eq!(status(&fixture), NONE);
+    assert!(!launch(&fixture).0.is_empty());
 }

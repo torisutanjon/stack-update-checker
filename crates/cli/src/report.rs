@@ -257,7 +257,7 @@ pub struct Report {
     pub sources: usize,     // repositories with current releases
     pub gaps: Vec<String>,  // fixed text and counts only, never file content
     pub retry: Option<u64>, // None: complete. Some: seconds until the next try
-    pub ttl: u64,           // seconds until the next check of a complete scan
+    pub ttl: Option<u64>,   // seconds until the next check; None: this run schedules none
     pub hidden: usize,      // findings left out by the settings
     pub links: bool,        // show release links
 }
@@ -283,7 +283,7 @@ impl Report {
         self.findings.dedup();
     }
 
-    pub fn render(mut self, color: bool) -> String {
+    pub fn render(&mut self, color: bool) -> String {
         self.tidy();
         let total = self.findings.len();
         let header = if total > 0 {
@@ -326,11 +326,14 @@ impl Report {
         if self.findings.iter().any(|f| f.security.is_some()) {
             lines.push("Advisory data: OSV and GitHub Advisory Database (CC-BY 4.0)".to_owned());
         }
-        let next = match self.retry {
-            None => format!("{}h", self.ttl / 3600),
-            Some(seconds) => format!("{}m", seconds.div_ceil(60)),
-        };
-        lines.push(format!("Next check: {next} | No dependencies modified"));
+        let next = self.ttl.map_or_else(String::new, |ttl| {
+            let next = match self.retry {
+                None => format!("{}h", ttl / 3600),
+                Some(seconds) => format!("{}m", seconds.div_ceil(60)),
+            };
+            format!("Next check: {next} | ")
+        });
+        lines.push(format!("{next}No dependencies modified"));
         lines.join("\n") + "\n"
     }
 }
@@ -402,7 +405,7 @@ mod tests {
             sources: 0,
             gaps: Vec::new(),
             retry: None,
-            ttl: 6 * 60 * 60,
+            ttl: Some(6 * 60 * 60),
             hidden: 0,
             links: true,
         }

@@ -20,12 +20,15 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
 const NO_CACHE: &str = "[stack-check] No usable cache directory; scan skipped.\n";
+const UNREADABLE: &str = "[stack-check] package.json could not be read; nothing was checked.\n";
+const BUSY: &str = "[stack-check] Another check is running.\n";
+const NEVER: &str = "No check has run yet.\n";
 const SOURCES_TTL: u64 = 7 * 24 * 60 * 60;
 const GITHUB: &str = "api.github.com";
 
@@ -45,45 +48,165 @@ pub trait Fetch: Sync {
     fn kev(&self, old: Option<&Kev>) -> Result<Kev, net::Error>;
 }
 
-/// Text to print; empty means stay silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Next to `dev`: says nothing unless there is something to say.
+    Auto,
+    Check {
+        force: bool,
+    },
+    /// Advisories only; the project still counts as not checked.
+    Security,
+}
+
+/// The project root and its cache.
+fn open(dir: &Path, env: &[(OsString, OsString)]) -> Result<(PathBuf, Cache), String> {
+    // a workspace member shares the lockfile and settings of its root
+    let dir = npm::root(dir);
+    let cache = cache::root(env).and_then(|root| Cache::new(root, &dir).ok());
+    cache
+        .map(|cache| (dir, cache))
+        .ok_or_else(|| NO_CACHE.to_owned())
+}
+
+/// Ok: text to print, empty means stay silent. Err: the check could not run.
 pub fn run(
     dir: &Path,
     env: &[(OsString, OsString)],
+    mode: Mode,
     config: &Config,
     color: bool,
     now: impl Fn() -> u64,
     fetch: impl Fetch,
-) -> String {
-    if !config.enabled {
-        return String::new();
+) -> Result<String, String> {
+    let auto = mode == Mode::Auto;
+    let force = mode == Mode::Check { force: true };
+    if auto && !config.enabled {
+        return Ok(String::new());
     }
-    // a workspace member shares the lockfile and settings of its root
-    let dir = npm::root(dir);
+    let color = color && config.colors;
+    let (dir, mut cache) = open(dir, env)?;
     let dir = dir.as_path();
-    let Some(mut cache) = cache::root(env).and_then(|root| Cache::new(root, dir).ok()) else {
-        return NO_CACHE.to_owned();
-    };
-    (cache.ttl, cache.workers) = (config.ttl, config.workers);
+    (cache.ttl, cache.workers, cache.force) = (config.ttl, config.workers, force);
     // before discover: a change made during the scan must not look fresh
     let registries = Registries::load(dir, env.iter().cloned(), config.npm_registry);
     let fingerprint = cache::fingerprint(dir, &registries);
-    let lock = match cache.start(&fingerprint, now()) {
-        Start::Fresh | Start::Busy => return String::new(),
+    let discover = || npm::discover(dir).map_err(|_| UNREADABLE.to_owned());
+    if mode == Mode::Security {
+        // no request without somewhere to keep what it answers, a GitHub limit above all
+        cache
+            .put("hosts", "probe", &(), now())
+            .map_err(|_| NO_CACHE.to_owned())?;
+        let inventory = discover()?;
+        let mut report = check(&inventory, &registries, &cache, &now, &fetch, config, true);
+        return Ok(report.render(color));
+    }
+    let lock = match cache.start(&fingerprint, now(), force) {
+        Start::Fresh => {
+            let saved = cache.saved().map(|(_, text)| text).unwrap_or_default();
+            return Ok(if auto && config.silent {
+                String::new()
+            } else {
+                saved
+            });
+        }
+        Start::Busy if auto => return Ok(String::new()),
+        Start::Busy => return Err(BUSY.to_owned()),
         Start::Cooldown(seconds) => {
             let minutes = seconds.div_ceil(60);
-            return format!("[stack-check] Last check was incomplete. Next try in {minutes}m.\n");
+            return Ok(format!(
+                "[stack-check] Last check was incomplete. Next try in {minutes}m.\n"
+            ));
         }
-        Start::Unavailable => return NO_CACHE.to_owned(),
+        Start::Unavailable => return Err(NO_CACHE.to_owned()),
         Start::Scan(lock) => lock,
     };
-    let Ok(inventory) = npm::discover(dir) else {
-        return "[stack-check] package.json could not be read; nothing was checked.\n".to_owned();
-    };
-    let mut report = check(&inventory, &registries, &cache, &now, &fetch, config);
+    let inventory = discover()?;
+    let mut report = check(&inventory, &registries, &cache, &now, &fetch, config, false);
     report.hide(config.minimum, &config.ignore);
+    let text = report.render(false);
     // unsaved state only means the next launch scans again
-    let _ = cache.finish(lock, &fingerprint, now(), report.retry);
-    report.render(color && config.colors)
+    let _ = cache.finish(lock, &fingerprint, now(), report.retry, &text);
+    Ok(if color { report.render(true) } else { text })
+}
+
+/// The saved report and its age. No network.
+pub fn status(dir: &Path, env: &[(OsString, OsString)], now: u64) -> Result<String, String> {
+    let (_, cache) = open(dir, env)?;
+    let Some((at, text)) = cache.saved() else {
+        return Ok(NEVER.to_owned());
+    };
+    let minutes = now.saturating_sub(at) / 60;
+    let age = if minutes < 60 {
+        format!("{minutes}m")
+    } else {
+        format!("{}h", minutes / 60)
+    };
+    Ok(format!("{text}Checked {age} ago.\n"))
+}
+
+/// The official sources already known for the direct dependencies. No network.
+pub fn sources(
+    dir: &Path,
+    env: &[(OsString, OsString)],
+    config: &Config,
+) -> Result<String, String> {
+    let (dir, cache) = open(dir, env)?;
+    let registries = Registries::load(&dir, env.iter().cloned(), config.npm_registry);
+    let inventory = npm::discover(&dir).map_err(|_| UNREADABLE.to_owned())?;
+    let (mut names, mut others) = (BTreeSet::new(), BTreeSet::new());
+    for dep in inventory.dependencies.iter().filter(|dep| dep.direct) {
+        match registries.classify(dep) {
+            // the name comes from a project file and is printed
+            Privacy::Npm(name) if npm::safe_name(name.as_str()) => {
+                names.insert(name);
+            }
+            _ => {
+                others.insert(&dep.name);
+            }
+        }
+    }
+    let mut out = "[stack-check] Sources of direct dependencies\n".to_owned();
+    for name in &names {
+        let known = sources::curated(name).or_else(|| {
+            cache
+                .get::<Option<Sources>>("sources", name.as_str())
+                .and_then(|(_, known)| known)
+        });
+        let text = match known {
+            None => "not looked up yet".to_owned(),
+            Some(known) => {
+                let found: Vec<_> = [
+                    ("repository", known.repo),
+                    ("website", known.site),
+                    ("feed", known.feed),
+                ]
+                .into_iter()
+                .filter_map(|(label, url)| Some(format!("{label}: {}", url?)))
+                .collect();
+                if found.is_empty() {
+                    "no official source found".to_owned()
+                } else {
+                    found.join(" | ")
+                }
+            }
+        };
+        out += &format!("{} | {text}\n", name.as_str());
+    }
+    if !others.is_empty() {
+        let others = count(others.len(), "private or unknown-origin package");
+        out += &format!("{others} not looked up\n");
+    }
+    Ok(out)
+}
+
+/// Removes every cached record of every project; locks and the GitHub pause stay.
+pub fn clear(dir: &Path, env: &[(OsString, OsString)]) -> Result<String, String> {
+    let (_, cache) = open(dir, env)?;
+    cache
+        .clear()
+        .map_err(|_| "[stack-check] The cache could not be cleared.\n".to_owned())?;
+    Ok("[stack-check] Cache cleared.\n".to_owned())
 }
 
 /// GitHub counts requests per address: a limit holds for every project here.
@@ -137,6 +260,7 @@ fn check(
     now: &impl Fn() -> u64,
     fetch: &impl Fetch,
     config: &Config,
+    security_only: bool,
 ) -> Report {
     // first: advisories matter most when the request budget runs out
     let github = Github::load(cache, now());
@@ -165,7 +289,7 @@ fn check(
     for dep in inventory
         .dependencies
         .iter()
-        .filter(|dep| dep.direct)
+        .filter(|dep| dep.direct && !security_only)
         .filter(released)
     {
         if dep.version.is_none() && dep.origin != Origin::Elsewhere {
@@ -199,7 +323,7 @@ fn check(
         .filter(|(_, record)| {
             !record
                 .as_ref()
-                .is_some_and(|(at, _)| cache::young(*at, now(), cache.ttl))
+                .is_some_and(|(at, _)| cache.fresh(*at, now(), cache.ttl))
         })
         .map(|(name, record)| (name, record.as_ref().map(|(_, packument)| packument)))
         .collect();
@@ -350,7 +474,7 @@ fn check(
             || survey.github_left
             || survey.kev_left)
             .then(|| wait.max(notes.wait).max(survey.wait).clamp(COOLDOWN, TTL)),
-        ttl: config.ttl,
+        ttl: (!security_only).then_some(config.ttl),
         hidden: 0,
         links: config.show_sources,
     }
@@ -569,11 +693,11 @@ where
             continue;
         }
         match cache.get::<Option<T>>(folder, key.as_ref()) {
-            Some((at, Some(value))) if cache::young(at, now(), ttl) => {
+            Some((at, Some(value))) if cache.fresh(at, now(), ttl) => {
                 out.fresh += 1;
                 out.got.insert(key, value);
             }
-            Some((at, None)) if cache::young(at, now(), COOLDOWN) => out.failed += 1,
+            Some((at, None)) if cache.fresh(at, now(), COOLDOWN) => out.failed += 1,
             record => {
                 let (at, old) = record.unwrap_or((0, None));
                 records.push((at, key, old));

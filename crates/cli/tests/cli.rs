@@ -95,7 +95,13 @@ fn version_and_help_go_to_stdout() {
 
 #[test]
 fn unknown_arguments_exit_2_with_usage_on_stderr() {
-    for args in [&["nope"][..], &["--version", "extra"]] {
+    for args in [
+        &["nope"][..],
+        &["--version", "extra"],
+        &["check", "--now"],
+        &["status", "x"],
+        &["cache"],
+    ] {
         let out = run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
@@ -104,4 +110,31 @@ fn unknown_arguments_exit_2_with_usage_on_stderr() {
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn manual_commands_answer_on_stdout() {
+    let out = scan_command("status", &["package.json"])
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"No check has run yet.\n");
+    let out = scan_command("clear", &["package.json"])
+        .args(["cache", "clear"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"[stack-check] Cache cleared.\n");
+}
+
+#[test]
+fn a_manual_command_that_cannot_run_exits_1() {
+    let out = scan_command("unreadable", &[])
+        .arg("sources")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.starts_with(b"[stack-check] "));
 }

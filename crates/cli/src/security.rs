@@ -1,6 +1,6 @@
 //! What OSV hits mean for one installed version, and which versions could fix it.
 
-use crate::cache::{self, Cache};
+use crate::cache::Cache;
 use crate::github;
 use crate::kev::Kev;
 use crate::net;
@@ -352,7 +352,7 @@ pub(crate) fn survey(
         // a chunk answered lately costs no budget: the next scan gets to the rest
         let kept = cache
             .get::<(Vec<Advisory>, bool)>("chunks", &key)
-            .filter(|&(at, _)| cache::young(at, now(), cache.ttl));
+            .filter(|&(at, _)| cache.fresh(at, now(), cache.ttl));
         let answer = match kept {
             Some((_, (records, whole))) => Ok((records, whole, None)),
             None => {
