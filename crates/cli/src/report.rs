@@ -22,6 +22,7 @@ pub struct Finding {
     pub update: Option<Update>,    // latest, else compatible
     pub in_range: Option<Version>, // only when it differs from update
     pub deprecated: bool,
+    pub notes: Option<(String /*url*/, Option<String> /*date*/)>, // release of `update`
 }
 
 impl Finding {
@@ -45,6 +46,7 @@ impl Finding {
             update,
             in_range,
             deprecated,
+            notes: None,
         })
     }
 
@@ -76,13 +78,20 @@ impl Finding {
         if self.deprecated {
             line += " | installed version deprecated";
         }
-        line + &format!(" | https://www.npmjs.com/package/{name}")
+        let Some((url, date)) = &self.notes else {
+            return line + &format!(" | https://www.npmjs.com/package/{name}");
+        };
+        if let Some(date) = date {
+            line += &format!(" | released {date}");
+        }
+        line + &format!(" | {url}")
     }
 }
 
 pub struct Report {
     pub findings: Vec<Finding>,
     pub checked: usize,     // compared with fresh registry data
+    pub sources: usize,     // repositories with current releases
     pub gaps: Vec<String>,  // fixed text and counts only, never file content
     pub retry: Option<u64>, // None: complete. Some: seconds until the next try
 }
@@ -115,8 +124,12 @@ impl Report {
         if !self.gaps.is_empty() {
             lines.push(format!("Partial coverage: {}.", self.gaps.join("; ")));
         }
+        let sources = match self.sources {
+            0 => String::new(),
+            n => format!(" | {} checked", count(n, "official source")),
+        };
         lines.push(format!(
-            "{} checked on the npm registry | Security advisories are not checked yet",
+            "{} checked on the npm registry{sources} | Security advisories are not checked yet",
             count(self.checked, "package version")
         ));
         let next = match self.retry {
@@ -189,6 +202,7 @@ mod tests {
         Report {
             checked: findings.len(),
             findings,
+            sources: 0,
             gaps: Vec::new(),
             retry: None,
         }

@@ -1,4 +1,7 @@
-use stack_check_scan::registry::{self, FetchError};
+use stack_check_scan::privacy::NpmName;
+use stack_check_scan::registry::{self, FetchError, Packument};
+use stack_check_scan::releases::{self, Releases};
+use stack_check_scan::sources::{self, Sources};
 use stack_check_scan::{net, scan};
 use std::io::{IsTerminal, Write, stderr, stdout};
 use std::process::ExitCode;
@@ -28,6 +31,28 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// None: a proxy is configured.
+struct Network(LazyLock<Option<net::Client>>);
+
+impl scan::Fetch for Network {
+    fn packument(&self, name: &NpmName, old: Option<&Packument>) -> Result<Packument, FetchError> {
+        match &*self.0 {
+            Some(client) => registry::packument(client, name, old),
+            None => Err(FetchError::Proxied),
+        }
+    }
+
+    fn sources(&self, name: &NpmName) -> Result<Sources, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        sources::manifest(client, name)
+    }
+
+    fn releases(&self, repo: &str, old: Option<&Releases>) -> Result<Releases, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        releases::releases(client, repo, old)
+    }
+}
+
 /// The block to print for the current directory.
 fn scan_here() -> String {
     let Ok(dir) = std::env::current_dir() else {
@@ -36,7 +61,7 @@ fn scan_here() -> String {
     };
     let env: Vec<_> = std::env::vars_os().collect();
     // built on the first fetch only: a cached run needs no TLS setup
-    let client = LazyLock::new(|| net::Client::new(std::env::vars_os()));
+    let network = Network(LazyLock::new(|| net::Client::new(std::env::vars_os())));
     let color = !cfg!(windows)
         && stderr().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
@@ -46,8 +71,5 @@ fn scan_here() -> String {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs())
     };
-    scan::run(&dir, &env, color, now, |name, old| match &*client {
-        Some(client) => registry::packument(client, name, old),
-        None => Err(FetchError::Proxied),
-    })
+    scan::run(&dir, &env, color, now, network)
 }

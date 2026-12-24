@@ -67,6 +67,9 @@ First match wins.
 
 API requests may redirect only within the same host. Crawl requests may go to any public host.
 
+- `api.github.com`: one request at a time.
+- After its rate limit, `api.github.com` is paused machine-wide (15 min to 6 h).
+
 Non-public ranges, from `crates/cli/src/net.rs`:
 
 | Family | Rule |

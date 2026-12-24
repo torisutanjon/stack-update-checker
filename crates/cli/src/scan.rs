@@ -1,21 +1,35 @@
 //! One launch: decide whether a scan is due, run it, return the text to show.
 
-use crate::cache::{self, Cache, Start, TTL};
+use crate::cache::{self, COOLDOWN, Cache, Start, TTL};
+use crate::net;
 use crate::npm::{self, Dependency, Inventory, Kind, Origin};
 use crate::privacy::{NpmName, Privacy, Registries};
 use crate::registry::{FetchError, Packument};
+use crate::releases::{self, Releases};
 use crate::report::{Finding, Report, count, describe};
+use crate::sources::{self, Sources};
 use crate::version::assess;
 use semver::Version;
-use std::collections::BTreeMap;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
 const WORKERS: usize = 8; // net.rs limits requests per host, the total and the time
 const NO_CACHE: &str = "[stack-check] No usable cache directory; scan skipped.\n";
+const SOURCES_TTL: u64 = 7 * 24 * 60 * 60;
+const GITHUB: &str = "api.github.com";
+
+/// Everything a scan asks the network for.
+pub trait Fetch: Sync {
+    fn packument(&self, name: &NpmName, old: Option<&Packument>) -> Result<Packument, FetchError>;
+    fn sources(&self, name: &NpmName) -> Result<Sources, net::Error>;
+    fn releases(&self, repo: &str, old: Option<&Releases>) -> Result<Releases, net::Error>;
+}
 
 /// Text to print; empty means stay silent.
 pub fn run(
@@ -23,7 +37,7 @@ pub fn run(
     env: &[(OsString, OsString)],
     color: bool,
     now: impl Fn() -> u64,
-    fetch: impl Fn(&NpmName, Option<&Packument>) -> Result<Packument, FetchError> + Sync,
+    fetch: impl Fetch,
 ) -> String {
     let Some(cache) = cache::root(env).and_then(|root| Cache::new(root, dir).ok()) else {
         return NO_CACHE.to_owned();
@@ -43,7 +57,7 @@ pub fn run(
     let Ok(inventory) = npm::discover(dir) else {
         return "[stack-check] package.json could not be read; nothing was checked.\n".to_owned();
     };
-    let report = check(&inventory, &registries, &cache, &now, fetch);
+    let report = check(&inventory, &registries, &cache, &now, &fetch);
     // unsaved state only means the next launch scans again
     let _ = cache.finish(lock, &fingerprint, now(), report.retry);
     report.render(color)
@@ -54,9 +68,10 @@ fn check(
     registries: &Registries,
     cache: &Cache,
     now: &impl Fn() -> u64,
-    fetch: impl Fn(&NpmName, Option<&Packument>) -> Result<Packument, FetchError> + Sync,
+    fetch: &impl Fetch,
 ) -> Report {
     let mut findings = Vec::new();
+    let mut fresh = Vec::new(); // findings from current registry data, by index
     let mut checked = 0;
     let mut gaps: Vec<String> = inventory.gaps.iter().map(describe).collect();
     let (mut unresolved, mut private, mut unknown) = (0, 0, 0);
@@ -95,7 +110,8 @@ fn check(
         .map(|(name, record)| (name, record.as_ref().map(|(_, packument)| packument)))
         .collect();
     let mut fetched = BTreeMap::new();
-    fetch_all(&due, &fetch, |name, result| {
+    let packument = |name: &NpmName, old: Option<&Packument>| fetch.packument(name, old);
+    fetch_all(&due, &packument, |name, _, result| {
         if let Ok(packument) = &result {
             let _ = cache.store(name, packument, now());
         }
@@ -136,8 +152,15 @@ fn check(
         if !old {
             checked += 1;
         }
-        findings.extend(Finding::new(name, installed, assessment));
+        if let Some(finding) = Finding::new(name, installed, assessment) {
+            if !old {
+                fresh.push(findings.len());
+            }
+            findings.push(finding);
+        }
     }
+
+    let notes = annotate(&mut findings, fresh, cache, now, fetch);
 
     for (n, noun, rest) in [
         (unresolved, "package", " without a resolved version"),
@@ -146,6 +169,9 @@ fn check(
         (not_public, "package", " not found on the npm registry"),
         (failed, "package", " could not be fetched"),
         (stale, "package", " from an earlier check"),
+        (notes.failed, "source", " could not be read"),
+        (notes.left, "source", " left for the next check"),
+        (notes.unknown, "package", " without a known release source"),
     ] {
         if n > 0 {
             gaps.push(count(n, noun) + rest);
@@ -157,16 +183,197 @@ fn check(
     Report {
         findings,
         checked,
+        sources: notes.checked,
         gaps,
-        retry: (failed > 0).then(|| wait.clamp(cache::COOLDOWN, TTL)),
+        // a source that failed is asked again on the usual schedule
+        retry: (failed > 0 || notes.left > 0).then(|| wait.max(notes.wait).clamp(COOLDOWN, TTL)),
     }
 }
 
+/// What looking for release notes came to.
+struct Notes {
+    checked: usize,
+    failed: usize,
+    left: usize,
+    wait: u64,
+    unknown: usize, // packages with no repository
+}
+
+/// Links the `fresh` findings to the release of the version they suggest.
+fn annotate(
+    findings: &mut [Finding],
+    mut fresh: Vec<usize>,
+    cache: &Cache,
+    now: &impl Fn() -> u64,
+    fetch: &impl Fetch,
+) -> Notes {
+    // MID before LOW: when the budget runs out, the urgent ones have been asked
+    fresh.sort_by_key(|&at| findings[at].urgency);
+    let mut curated = BTreeMap::new();
+    let mut wanted = Vec::new();
+    for &at in &fresh {
+        let name = &findings[at].name;
+        match sources::curated(name) {
+            Some(known) => {
+                curated.insert(name.clone(), known);
+            }
+            None => wanted.push(name.clone()),
+        }
+    }
+    let ask = |name: &NpmName, _: Option<&Sources>| fetch.sources(name);
+    let mut known = gather(cache, "sources", wanted, SOURCES_TTL, now, ask);
+    known.got.extend(curated);
+
+    let mut unknown = BTreeSet::new();
+    let mut repos = Vec::new();
+    for &at in &fresh {
+        let name = &findings[at].name;
+        match known.got.get(name).map(|sources| &sources.repo) {
+            Some(Some(repo)) => repos.push(repo.clone()),
+            Some(None) => {
+                unknown.insert(name);
+            }
+            None => {}
+        }
+    }
+    let unknown = unknown.len();
+
+    // GitHub counts requests per address: a limit holds for every project here
+    let paused = cache
+        .get::<u64>("hosts", GITHUB)
+        .map_or(0, |(_, until)| until.saturating_sub(now()));
+    let limit = AtomicU64::new(0);
+    let ask = |repo: &String, old: Option<&Releases>| {
+        let github = repo.starts_with("https://github.com/");
+        if github && paused > 0 {
+            return Err(net::Error::RateLimited(paused));
+        }
+        let result = fetch.releases(repo, old);
+        if github && let Err(net::Error::RateLimited(seconds)) = result {
+            limit.fetch_max(seconds.clamp(COOLDOWN, TTL), Ordering::Relaxed);
+        }
+        result
+    };
+    let released = gather(cache, "releases", repos, TTL, now, ask);
+    let limit = limit.into_inner();
+    if limit > 0 {
+        // unsaved only means this process's limit is forgotten
+        let _ = cache.put("hosts", GITHUB, &(now() + limit), now());
+    }
+
+    for at in fresh {
+        let finding = &mut findings[at];
+        let notes = finding.update.as_ref().and_then(|update| {
+            let sources = known.got.get(&finding.name)?;
+            let repo = sources.repo.as_ref()?;
+            let release = releases::find(
+                &released.got.get(repo)?.list,
+                finding.name.as_str(),
+                repo,
+                sources.mono,
+                &update.version,
+            )?;
+            Some((releases::link(repo, &release.tag), release.date.clone()))
+        });
+        finding.notes = notes;
+    }
+
+    Notes {
+        checked: released.fresh,
+        failed: known.failed + released.failed,
+        left: known.left + released.left,
+        wait: known.wait.max(released.wait),
+        unknown,
+    }
+}
+
+struct Gathered<K, T> {
+    got: BTreeMap<K, T>,
+    fresh: usize,
+    failed: usize,
+    left: usize,
+    wait: u64,
+}
+
+/// One cached value per key. A failure keeps the old value; with none, it cools down.
+fn gather<K, T>(
+    cache: &Cache,
+    folder: &str,
+    keys: Vec<K>,
+    ttl: u64,
+    now: &impl Fn() -> u64,
+    fetch: impl Fn(&K, Option<&T>) -> Result<T, net::Error> + Sync,
+) -> Gathered<K, T>
+where
+    K: Ord + Clone + Sync + AsRef<str>,
+    T: Serialize + DeserializeOwned + Send + Sync,
+{
+    let mut out = Gathered {
+        got: BTreeMap::new(),
+        fresh: 0,
+        failed: 0,
+        left: 0,
+        wait: 0,
+    };
+    let mut seen = BTreeSet::new();
+    let mut records = Vec::new();
+    for key in keys {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        match cache.get::<Option<T>>(folder, key.as_ref()) {
+            Some((at, Some(value))) if cache::young(at, now(), ttl) => {
+                out.fresh += 1;
+                out.got.insert(key, value);
+            }
+            Some((at, None)) if cache::young(at, now(), COOLDOWN) => out.failed += 1,
+            record => {
+                let (at, old) = record.unwrap_or((0, None));
+                records.push((at, key, old));
+            }
+        }
+    }
+    // the longest unasked first
+    records.sort_by_key(|&(at, ..)| at);
+    let due: Vec<_> = records
+        .iter()
+        .map(|(_, key, old)| (key, old.as_ref()))
+        .collect();
+    fetch_all(&due, &fetch, |key, old, result| match result {
+        Ok(value) => {
+            let value = Some(value);
+            let _ = cache.put(folder, key.as_ref(), &value, now());
+            if let Some(value) = value {
+                out.fresh += 1;
+                out.got.insert(key.clone(), value);
+            }
+        }
+        // not asked, or told to wait: nothing was learned
+        Err(net::Error::Budget) => out.left += 1,
+        Err(net::Error::RateLimited(seconds)) => {
+            out.left += 1;
+            out.wait = out.wait.max(seconds);
+        }
+        Err(_) => {
+            out.failed += 1;
+            if old.is_none() {
+                let _ = cache.put(folder, key.as_ref(), &None::<T>, now());
+            }
+        }
+    });
+    for (_, key, old) in records {
+        if let Some(old) = old {
+            out.got.entry(key).or_insert(old);
+        }
+    }
+    out
+}
+
 /// Fetches `due` on up to WORKERS threads; `done` runs on this thread as results arrive.
-fn fetch_all(
-    due: &[(&NpmName, Option<&Packument>)],
-    fetch: &(impl Fn(&NpmName, Option<&Packument>) -> Result<Packument, FetchError> + Sync),
-    mut done: impl FnMut(&NpmName, Result<Packument, FetchError>),
+fn fetch_all<K: Sync, T: Sync, R: Send>(
+    due: &[(&K, Option<&T>)],
+    fetch: &(impl Fn(&K, Option<&T>) -> R + Sync),
+    mut done: impl FnMut(&K, Option<&T>, R),
 ) {
     let next = AtomicUsize::new(0);
     let (sender, receiver) = mpsc::channel();
@@ -187,7 +394,7 @@ fn fetch_all(
         }
         drop(sender);
         for (index, result) in receiver {
-            done(due[index].0, result);
+            done(due[index].0, due[index].1, result);
         }
     });
 }

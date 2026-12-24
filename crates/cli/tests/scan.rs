@@ -1,8 +1,11 @@
 use semver::Version;
 use stack_check_scan::cache::{COOLDOWN, TTL};
+use stack_check_scan::net;
 use stack_check_scan::privacy::NpmName;
 use stack_check_scan::registry::{FetchError, Packument};
-use stack_check_scan::scan::run;
+use stack_check_scan::releases::{Release, Releases};
+use stack_check_scan::scan::{Fetch, run};
+use stack_check_scan::sources::Sources;
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
@@ -93,25 +96,81 @@ fn newer() -> Result<Packument, FetchError> {
     })
 }
 
-/// One launch: the output and the names that reached fetch, sorted.
-fn launch_with(
+type PackumentAnswer<'a> =
+    &'a (dyn Fn(&str, Option<&Packument>) -> Result<Packument, FetchError> + Sync);
+type SourcesAnswer<'a> = &'a (dyn Fn(&str) -> Result<Sources, net::Error> + Sync);
+type ReleasesAnswer<'a> = &'a (dyn Fn(&str) -> Result<Releases, net::Error> + Sync);
+
+/// What reached each fetch, sorted.
+#[derive(Debug, Default, PartialEq)]
+struct Calls {
+    packuments: Vec<String>,
+    sources: Vec<String>,
+    releases: Vec<String>,
+}
+
+struct Fake<'a> {
+    packument: PackumentAnswer<'a>,
+    sources: SourcesAnswer<'a>,
+    releases: ReleasesAnswer<'a>,
+    calls: &'a Mutex<Calls>,
+}
+
+impl Fetch for Fake<'_> {
+    fn packument(&self, name: &NpmName, old: Option<&Packument>) -> Result<Packument, FetchError> {
+        let name = name.as_str();
+        self.calls.lock().unwrap().packuments.push(name.to_owned());
+        (self.packument)(name, old)
+    }
+
+    fn sources(&self, name: &NpmName) -> Result<Sources, net::Error> {
+        let name = name.as_str();
+        self.calls.lock().unwrap().sources.push(name.to_owned());
+        (self.sources)(name)
+    }
+
+    fn releases(&self, repo: &str, _: Option<&Releases>) -> Result<Releases, net::Error> {
+        self.calls.lock().unwrap().releases.push(repo.to_owned());
+        (self.releases)(repo)
+    }
+}
+
+fn launch_all(
     fixture: &Fixture,
-    answer: impl Fn(&str, Option<&Packument>) -> Result<Packument, FetchError> + Sync,
-) -> (String, Vec<String>) {
-    let fetched = Mutex::new(Vec::new());
+    packument: PackumentAnswer,
+    sources: SourcesAnswer,
+    releases: ReleasesAnswer,
+) -> (String, Calls) {
+    let calls = Mutex::new(Calls::default());
+    let fake = Fake {
+        packument,
+        sources,
+        releases,
+        calls: &calls,
+    };
     let output = run(
         &fixture.project,
         &fixture.env,
         false,
         || fixture.clock.get(),
-        |name: &NpmName, old: Option<&Packument>| {
-            fetched.lock().unwrap().push(name.as_str().to_owned());
-            answer(name.as_str(), old)
-        },
+        fake,
     );
-    let mut fetched = fetched.into_inner().unwrap();
-    fetched.sort();
-    (output, fetched)
+    let mut calls = calls.into_inner().unwrap();
+    calls.packuments.sort();
+    calls.sources.sort();
+    calls.releases.sort();
+    (output, calls)
+}
+
+/// One launch: the output and the names that reached the packument fetch, sorted.
+fn launch_with(
+    fixture: &Fixture,
+    answer: impl Fn(&str, Option<&Packument>) -> Result<Packument, FetchError> + Sync,
+) -> (String, Vec<String>) {
+    let (output, calls) = launch_all(fixture, &answer, &|_| Ok(Sources::default()), &|_| {
+        Ok(Releases::default())
+    });
+    (output, calls.packuments)
 }
 
 fn launch(fixture: &Fixture) -> (String, Vec<String>) {
@@ -346,4 +405,224 @@ fn partial_scan_resumes() {
     );
     advance(&fixture, COOLDOWN);
     assert_eq!(launch(&fixture).1, ["b"]);
+}
+
+fn repo(name: &str) -> String {
+    format!("https://github.com/o/{name}")
+}
+
+fn found(name: &str) -> Result<Sources, net::Error> {
+    Ok(Sources {
+        repo: Some(repo(name)),
+        ..Sources::default()
+    })
+}
+
+fn released(tag: &str, date: Option<&str>) -> Result<Releases, net::Error> {
+    Ok(Releases {
+        list: vec![Release {
+            tag: tag.to_owned(),
+            date: date.map(str::to_owned),
+        }],
+        etag: None,
+    })
+}
+
+/// A launch where everything is newer and every repository has released 2.0.0.
+fn launch_notes(fixture: &Fixture) -> (String, Calls) {
+    launch_all(fixture, &|_, _| newer(), &found, &|_| {
+        released("v2.0.0", None)
+    })
+}
+
+/// Another lockfile, same direct dependencies: a rescan inside the TTL.
+fn touch(fixture: &Fixture, names: &[&str]) {
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| (*name, Some(tarball(name))))
+        .collect();
+    write(fixture, &entries, &["touched"]);
+}
+
+#[test]
+fn release_link_for_curated_and_unknown_packages() {
+    let fixture = fixture("notes", &["a", "drizzle-orm"]);
+    let (output, calls) = launch_all(&fixture, &|_, _| newer(), &found, &|url| {
+        if url.ends_with("/drizzle-orm") {
+            released("v2.0.0", Some("2025-06-03"))
+        } else {
+            released("2.0.0", None)
+        }
+    });
+    for line in [
+        "MID   a 1.0.0 -> 2.0.0 | major release | https://github.com/o/a/releases/tag/2.0.0\n",
+        "MID   drizzle-orm 1.0.0 -> 2.0.0 | major release | released 2025-06-03 | https://github.com/drizzle-team/drizzle-orm/releases/tag/v2.0.0\n",
+        "2 package versions checked on the npm registry | 2 official sources checked | ",
+    ] {
+        assert!(output.contains(line), "{line}: {output}");
+    }
+    assert!(!output.contains("npmjs.com"), "{output}");
+    assert_eq!(calls.sources, ["a"]);
+    assert_eq!(
+        calls.releases,
+        ["https://github.com/drizzle-team/drizzle-orm", &repo("a")]
+    );
+}
+
+#[test]
+fn no_source_calls_without_a_fresh_finding() {
+    let fixture = fixture("quiet", &["stale"]);
+    launch_notes(&fixture);
+    advance(&fixture, 8 * 24 * 60 * 60);
+    write(
+        &fixture,
+        &[
+            ("private", Some("https://npm.corp.example/x.tgz".into())),
+            ("unknown", None),
+            ("gone", Some(tarball("gone"))),
+            ("stale", Some(tarball("stale"))),
+            ("same", Some(tarball("same"))),
+        ],
+        &[],
+    );
+    let (output, calls) = launch_all(
+        &fixture,
+        &|name, _| match name {
+            "gone" => Err(FetchError::NotPublic),
+            "stale" => Err(FetchError::Unavailable),
+            _ => newer().map(|mut packument| {
+                packument.latest = Some(Version::new(1, 0, 0));
+                packument.versions.remove(&Version::new(2, 0, 0));
+                packument
+            }),
+        },
+        &found,
+        &|_| released("v2.0.0", None),
+    );
+    assert!(output.contains("stale 1.0.0 -> 2.0.0"), "{output}");
+    assert_eq!(calls.packuments, ["gone", "same", "stale"]);
+    assert_eq!((calls.sources, calls.releases), (vec![], vec![]));
+}
+
+#[test]
+fn one_repository_is_asked_once() {
+    let fixture = fixture("shared-repo", &["a", "b"]);
+    let (_, calls) = launch_all(&fixture, &|_, _| newer(), &|_| found("r"), &|_| {
+        released("v2.0.0", None)
+    });
+    assert_eq!(calls.releases, [repo("r")]);
+}
+
+#[test]
+fn cached_sources_and_releases_are_not_asked_again() {
+    let fixture = fixture("notes-cache", &["a"]);
+    let (first, _) = launch_notes(&fixture);
+    touch(&fixture, &["a"]);
+    assert_eq!(launch_notes(&fixture), (first, Calls::default()));
+}
+
+#[test]
+fn spent_budget_leaves_the_rest_for_the_next_check() {
+    let fixture = fixture("budget", &["a", "b"]);
+    let (output, _) = launch_all(&fixture, &|_, _| newer(), &found, &|url| {
+        if url.ends_with("/b") {
+            Err(net::Error::Budget)
+        } else {
+            released("v2.0.0", None)
+        }
+    });
+    assert!(
+        output.contains("1 source left for the next check"),
+        "{output}"
+    );
+    assert!(output.contains("Next check: 15m"), "{output}");
+    advance(&fixture, COOLDOWN);
+    let (output, calls) = launch_notes(&fixture);
+    let expected = Calls {
+        releases: vec![repo("b")],
+        ..Calls::default()
+    };
+    assert_eq!(calls, expected);
+    assert!(output.contains("Next check: 6h"), "{output}");
+}
+
+#[test]
+fn github_limit_holds_for_every_project() {
+    let first = fixture("limit-a", &["a"]);
+    let (output, _) = launch_all(&first, &|_, _| newer(), &found, &|_| {
+        Err(net::Error::RateLimited(7200))
+    });
+    assert!(output.contains("Next check: 120m"), "{output}");
+
+    let mut second = fixture("limit-b", &["b", "c"]);
+    for (key, value) in &mut second.env {
+        if ["XDG_CACHE_HOME", "HOME", "LOCALAPPDATA"].contains(&key.to_str().unwrap()) {
+            let shared = first.env.iter().find(|(other, _)| other == key).unwrap();
+            value.clone_from(&shared.1);
+        }
+    }
+    let launch = |fixture: &Fixture| {
+        launch_all(
+            fixture,
+            &|_, _| newer(),
+            &|name| match name {
+                "c" => Ok(Sources {
+                    repo: Some("https://gitlab.com/g/c".to_owned()),
+                    ..Sources::default()
+                }),
+                name => found(name),
+            },
+            &|_| released("v2.0.0", None),
+        )
+    };
+    advance(&second, 60);
+    let (output, calls) = launch(&second);
+    assert_eq!(calls.releases, ["https://gitlab.com/g/c"]);
+    assert!(output.contains("Next check: 119m"), "{output}");
+    advance(&second, 7140);
+    assert_eq!(launch(&second).1.releases, [repo("b")]);
+}
+
+#[test]
+fn failed_source_is_a_gap_and_keeps_the_usual_schedule() {
+    let fixture = fixture("source-down", &["a"]);
+    let down = |fixture: &Fixture| {
+        launch_all(fixture, &|_, _| newer(), &found, &|_| {
+            Err(net::Error::Unavailable)
+        })
+    };
+    let (output, _) = down(&fixture);
+    assert!(output.contains("1 source could not be read"), "{output}");
+    assert!(output.contains("Next check: 6h"), "{output}");
+    touch(&fixture, &["a"]);
+    let (output, calls) = down(&fixture);
+    assert_eq!(calls, Calls::default());
+    assert!(output.contains("1 source could not be read"), "{output}");
+}
+
+#[test]
+fn failed_refresh_keeps_the_old_release_link() {
+    let fixture = fixture("source-stale", &["a"]);
+    launch_notes(&fixture);
+    advance(&fixture, TTL);
+    let (output, calls) = launch_all(&fixture, &|_, _| newer(), &found, &|_| {
+        Err(net::Error::Unavailable)
+    });
+    assert_eq!(calls.releases, [repo("a")]);
+    assert!(output.contains("/o/a/releases/tag/v2.0.0"), "{output}");
+    assert!(output.contains("1 source could not be read"), "{output}");
+}
+
+#[test]
+fn package_without_a_repository_is_counted() {
+    let fixture = fixture("no-repo", &["a"]);
+    let (output, _) = launch(&fixture);
+    assert!(
+        output.contains("1 package without a known release source"),
+        "{output}"
+    );
+    assert!(
+        output.contains("https://www.npmjs.com/package/a"),
+        "{output}"
+    );
 }
