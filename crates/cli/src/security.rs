@@ -1,6 +1,6 @@
 //! What OSV hits mean for one installed version, and which versions could fix it.
 
-use crate::cache::{Cache, TTL};
+use crate::cache::{self, Cache, TTL};
 use crate::github;
 use crate::kev::Kev;
 use crate::net;
@@ -11,6 +11,7 @@ use crate::registry::Packument;
 use crate::report::Urgency;
 use crate::scan::{Fetch, Github, gather};
 use semver::Version;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +54,7 @@ pub enum Fix {
         version: Version,
         breaking: bool,
         verified: bool,
+        others: bool, // OSV reports the fix too, without malware
     },
     None,
     Unknown,
@@ -158,7 +160,11 @@ pub fn candidates(
     }
     if !out.is_empty() {
         Ok(out)
-    } else if newer().any(|(version, _)| answers(version).contains(&None)) {
+    } else if newer().any(|(version, _)| {
+        // unclear, or fixed but deprecated
+        let answers = answers(version);
+        answers.contains(&None) || !answers.contains(&Some(true))
+    }) {
         Err(Fix::Unknown)
     } else {
         Err(Fix::None)
@@ -310,12 +316,17 @@ pub(crate) fn survey(
                 if !hits.is_empty() || stored.is_some() {
                     let _ = cache.put("hits", &key, &hits, now());
                 }
-            } else if let Some((_, old)) = stored
-                && !old.is_empty()
-            {
-                stale = true;
-                let new: BTreeSet<String> = hits.iter().map(|hit| id(hit).to_owned()).collect();
-                hits.extend(old.into_iter().filter(|hit| !new.contains(id(hit))));
+            } else {
+                if let Some((_, old)) = stored
+                    && !old.is_empty()
+                {
+                    stale = true;
+                    let new: BTreeSet<String> = hits.iter().map(|hit| id(hit).to_owned()).collect();
+                    hits.extend(old.into_iter().filter(|hit| !new.contains(id(hit))));
+                }
+                if !hits.is_empty() {
+                    let _ = cache.put("hits", &key, &hits, now());
+                }
             }
             keys.push((hits, whole, stale));
         }
@@ -327,17 +338,46 @@ pub(crate) fn survey(
         .map(|(_, version, public, _)| (public.clone(), version.clone()))
         .collect();
     let mut listed = Vec::new(); // per package, GitHub's records
-    for (at, chunk) in github::chunks(&query).into_iter().enumerate() {
-        let answer = if at < CHUNKS {
-            github.ask(|| fetch.github(chunk))
-        } else {
-            Err(net::Error::Budget)
+    let mut asked = 0;
+    for chunk in github::chunks(&query) {
+        let names: Vec<_> = chunk
+            .iter()
+            .map(|(public, version)| format!("{}@{version}", public.as_str()))
+            .collect();
+        let key = names.join(",");
+        // a chunk answered lately costs no budget: the next scan gets to the rest
+        let kept = cache
+            .get::<(Vec<Advisory>, bool)>("chunks", &key)
+            .filter(|&(at, _)| cache::young(at, now(), TTL));
+        let answer = match kept {
+            Some((_, (records, whole))) => Ok((records, whole, None)),
+            None => {
+                let answer = if asked < CHUNKS {
+                    asked += 1;
+                    github.ask(|| fetch.github(chunk))
+                } else {
+                    Err(net::Error::Budget)
+                };
+                match &answer {
+                    Ok((.., Some(net::Error::RateLimited(seconds)))) => github.limited(*seconds),
+                    Ok((records, whole, _)) => {
+                        let _ = cache.put("chunks", &key, &(records, whole), now());
+                    }
+                    Err(_) => {}
+                }
+                answer
+            }
         };
-        if let Err(net::Error::RateLimited(seconds)) = answer {
-            out.wait = out.wait.max(seconds);
+        let error = match &answer {
+            Ok((.., error)) => error.as_ref(),
+            Err(error) => Some(error),
+        };
+        if let Some(net::Error::RateLimited(seconds)) = error {
+            out.wait = out.wait.max(*seconds);
         }
+        let limited = matches!(error, Some(net::Error::Budget | net::Error::RateLimited(_)));
         let (records, whole) = match &answer {
-            Ok((records, whole)) => (records.as_slice(), *whole),
+            Ok((records, whole, _)) => (records.as_slice(), *whole),
             Err(_) => (&[][..], false),
         };
         for (public, version) in chunk {
@@ -354,8 +394,7 @@ pub(crate) fn survey(
                 .collect();
             if !whole {
                 out.unchecked += 1;
-                out.github_left |=
-                    matches!(answer, Err(net::Error::Budget | net::Error::RateLimited(_)));
+                out.github_left |= limited;
             }
             let key = format!("{name}@{version}");
             let stored = cache.get::<Vec<Advisory>>("github", &key);
@@ -478,11 +517,31 @@ pub(crate) fn resolve<'a>(
                     let found = answer.as_ref();
                     found.is_some_and(|found| found.whole && found.hits.is_empty())
                 });
-                let version = versions.swap_remove(clean.unwrap_or(0));
-                Fix::Version {
-                    breaking: breaking(installed, &version),
-                    verified: clean.is_some(),
-                    version,
+                let unanswered = || {
+                    checked.iter().position(|answer| {
+                        let found = answer.as_ref();
+                        found.is_none_or(|found| !found.whole && found.hits.is_empty())
+                    })
+                };
+                let other = || {
+                    checked.iter().position(|answer| {
+                        let hits = answer.iter().flat_map(|found| &found.hits);
+                        !hits.into_iter().any(|hit| hit.starts_with("MAL-"))
+                    })
+                };
+                let unsure = clean.or_else(unanswered);
+                // never a version OSV calls malware
+                match unsure.or_else(other) {
+                    Some(at) => {
+                        let version = versions.swap_remove(at);
+                        Fix::Version {
+                            breaking: breaking(installed, &version),
+                            verified: clean.is_some(),
+                            others: unsure.is_none(),
+                            version,
+                        }
+                    }
+                    None => Fix::Unknown,
                 }
             }
         };
@@ -494,6 +553,20 @@ pub(crate) fn resolve<'a>(
                     .as_ref()
                     .is_some_and(|kev| one.ids.iter().any(|id| kev.cves.contains(id)));
         }
+        // most urgent first: the report prints only the first few
+        advice.sort_by(|a, b| {
+            let key = |one: &'_ Advice| {
+                let severity = Reverse(one.severity);
+                (
+                    !one.malicious,
+                    urgency(one),
+                    !one.exploited,
+                    !one.sure,
+                    severity,
+                )
+            };
+            key(a).cmp(&key(b)).then_with(|| a.ids.cmp(&b.ids))
+        });
         let security = Security {
             advice,
             fix,
@@ -705,6 +778,10 @@ mod tests {
         assert_eq!(picks(&versions, &unclear), Err(Fix::Unknown));
         let missing = [affected[0].clone(), ("GHSA-b".to_owned(), None)];
         assert_eq!(picks(&versions, &missing), Err(Fix::Unknown));
+        // fixed versions exist but all are deprecated
+        let deprecated = [("1.0.0", false), ("1.5.0", true)];
+        let fixable = [fixed("GHSA-a", &[], "1.2.0")];
+        assert_eq!(picks(&deprecated, &fixable), Err(Fix::Unknown));
         assert_eq!(
             candidates("a", &version("1.0.0"), None, &affected),
             Err(Fix::Unknown)

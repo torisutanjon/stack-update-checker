@@ -1,5 +1,6 @@
 use semver::Version;
 use stack_check_scan::cache::{COOLDOWN, TTL};
+use stack_check_scan::github;
 use stack_check_scan::kev::Kev;
 use stack_check_scan::net;
 use stack_check_scan::osv::{Advisory, Affected, Found, Op, Range, Severity};
@@ -123,7 +124,7 @@ type PublicAnswer<'a> = &'a (dyn Fn(&str) -> Result<bool, net::Error> + Sync);
 type AffectingAnswer<'a> = &'a (dyn Fn(&[String]) -> Result<Vec<Found>, net::Error> + Sync);
 type AdvisoryAnswer<'a> = &'a (dyn Fn(&str) -> Result<Advisory, net::Error> + Sync);
 
-type GithubAnswer<'a> = &'a (dyn Fn(&[String]) -> Result<(Vec<Advisory>, bool), net::Error> + Sync);
+type GithubAnswer<'a> = &'a (dyn Fn(&[String]) -> Result<github::Answer, net::Error> + Sync);
 type KevAnswer<'a> = &'a (dyn Fn() -> Result<Kev, net::Error> + Sync);
 
 struct Osv<'a> {
@@ -145,7 +146,7 @@ struct Asked {
 }
 
 const CLEAN: Osv = Osv {
-    github: &|_| Ok((Vec::new(), true)),
+    github: &|_| Ok((Vec::new(), true, None)),
     kev: &|| Err(net::Error::Unavailable),
     public: &|_| Ok(true),
     affecting: &|sent| Ok(sent.iter().map(|_| found_hits(&[])).collect()),
@@ -218,10 +219,7 @@ impl Fetch for Fake<'_> {
         (self.osv.advisory)(id)
     }
 
-    fn github(
-        &self,
-        packages: &[(PublicName, Version)],
-    ) -> Result<(Vec<Advisory>, bool), net::Error> {
+    fn github(&self, packages: &[(PublicName, Version)]) -> Result<github::Answer, net::Error> {
         let sent: Vec<_> = packages
             .iter()
             .map(|(name, version)| format!("{}@{version}", name.as_str()))
@@ -1207,7 +1205,7 @@ fn patched_version_is_rechecked() {
     let (output, asked) = scan_newer(&fixture, &osv);
     has(
         &output,
-        "Patched: 2.0.0 | breaking upgrade | may have other advisories",
+        "Patched: 2.0.0 | breaking upgrade | has other advisories",
     );
     assert_eq!(asked.sent, ["a@1.0.0", "a@2.0.0"]);
 }
@@ -1270,8 +1268,8 @@ fn rated(id: &str, severity: Severity, name: &str, below: u64, aliases: &[&str])
 
 fn listing(
     records: Vec<Advisory>,
-) -> impl Fn(&[String]) -> Result<(Vec<Advisory>, bool), net::Error> + Sync {
-    move |_: &[String]| Ok((records.clone(), true))
+) -> impl Fn(&[String]) -> Result<github::Answer, net::Error> + Sync {
+    move |_: &[String]| Ok((records.clone(), true, None))
 }
 
 #[test]
@@ -1552,4 +1550,150 @@ fn private_names_never_reach_github() {
     };
     let (_, asked) = scan_newer(&fixture, &osv);
     assert_eq!(asked.github, ["@s/open@1.0.0", "plain@1.0.0"]);
+}
+
+#[test]
+fn github_chunks_converge_across_scans() {
+    let prefix = "x".repeat(200);
+    let names: Vec<_> = (0..400).map(|i| format!("{prefix}-{i:03}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let fixture = fixture("gh-converge", &[]);
+    write(&fixture, &[], &names);
+    let (output, first) = scan_newer(&fixture, &CLEAN);
+    assert!(first.github.len() < 400);
+    has(&output, "Next check: 15m");
+    advance(&fixture, COOLDOWN);
+    let (output, second) = scan_newer(&fixture, &CLEAN);
+    assert_eq!(first.github.len() + second.github.len(), 400);
+    assert!(second.github.iter().all(|key| !first.github.contains(key)));
+    has(&output, "Next check: 6h");
+}
+
+#[test]
+fn exploited_advisory_is_printed_first() {
+    let fixture = fixture("kev-first", &["a"]);
+    let github = listing(
+        (1..=6)
+            .map(|n| {
+                let severity = if n == 6 {
+                    Severity::Low
+                } else {
+                    Severity::High
+                };
+                let cve = format!("CVE-{n}");
+                rated(&format!("GHSA-{n}"), severity, "a", 2, &[&cve])
+            })
+            .collect(),
+    );
+    let kev = || catalog(&["CVE-6"]);
+    let osv = Osv {
+        github: &github,
+        kev: &kev,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    let first = output.lines().find(|line| line.contains("Advisory: "));
+    assert!(
+        first.is_some_and(|line| line.contains("GHSA-6")),
+        "{output}"
+    );
+}
+
+/// The fix line when 2.0.0 and 3.0.0 answer with these ids, whole or not.
+fn fix_among(name: &str, two: (&[&str], bool), three: (&[&str], bool)) -> String {
+    let fixture = fixture(name, &["a"]);
+    let affecting = |sent: &[String]| {
+        Ok(sent
+            .iter()
+            .map(|key| {
+                let (ids, whole) = match key.as_str() {
+                    "a@2.0.0" => two,
+                    "a@3.0.0" => three,
+                    _ => (&["GHSA-1"][..], true),
+                };
+                Found {
+                    whole,
+                    ..found_hits(ids)
+                }
+            })
+            .collect())
+    };
+    let osv = Osv {
+        affecting: &affecting,
+        advisory: &detail,
+        ..CLEAN
+    };
+    let version = |text| Version::parse(text).unwrap();
+    let packument = |_: &str, _: Option<&Packument>| {
+        Ok(Packument {
+            latest: Some(version("3.0.0")),
+            versions: ["1.0.0", "2.0.0", "3.0.0"]
+                .map(|v| (version(v), false))
+                .into(),
+            etag: None,
+        })
+    };
+    let (output, _) = launch_osv(&fixture, &osv, &packument);
+    let line = output.lines().find(|line| line.contains("Patched"));
+    line.unwrap_or_default().trim().to_owned()
+}
+
+#[test]
+fn fix_without_a_clean_candidate() {
+    assert_eq!(
+        fix_among("fix-unanswered", (&["GHSA-2"], true), (&[], false)),
+        "Patched: 3.0.0 | breaking upgrade | may have other advisories"
+    );
+    assert_eq!(
+        fix_among("fix-other", (&["MAL-1"], true), (&["GHSA-2"], true)),
+        "Patched: 3.0.0 | breaking upgrade | has other advisories"
+    );
+    assert_eq!(
+        fix_among("fix-malware", (&["MAL-1"], true), (&["MAL-2"], false)),
+        "Patched version unknown | see the advisory"
+    );
+}
+
+#[test]
+fn partial_hits_are_kept() {
+    let fixture = fixture("osv-partial", &["a"]);
+    let partial = |sent: &[String]| {
+        let found = |_: &String| Found {
+            whole: false,
+            ..found_hits(&["GHSA-1"])
+        };
+        Ok(sent.iter().map(found).collect())
+    };
+    let osv = Osv {
+        affecting: &partial,
+        advisory: &detail,
+        ..CLEAN
+    };
+    has(&scan_newer(&fixture, &osv).0, ADVISORY);
+    advance(&fixture, TTL);
+    let osv = Osv {
+        affecting: &down,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, ADVISORY);
+}
+
+#[test]
+fn github_limit_on_a_later_page_pauses_and_is_not_stored() {
+    let fixture = fixture("gh-page-limit", &["a"]);
+    let limited = |_: &[String]| Ok((Vec::new(), false, Some(net::Error::RateLimited(7200))));
+    let osv = Osv {
+        github: &limited,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(
+        &output,
+        "1 package not cross-checked with GitHub advisories",
+    );
+    has(&output, "Next check: 120m");
+    advance(&fixture, 7200);
+    let (_, asked) = scan_newer(&fixture, &CLEAN);
+    assert_eq!(asked.github, ["a@1.0.0"]);
 }

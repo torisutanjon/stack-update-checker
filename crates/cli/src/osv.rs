@@ -449,8 +449,17 @@ fn ranges(events: &[BTreeMap<String, String>]) -> Option<(Vec<Range>, Option<Ver
 }
 
 fn parse(text: &str) -> Option<Version> {
-    let text = if text == "0" { "0.0.0-0" } else { text };
-    Version::parse(text).ok()
+    if text == "0" {
+        return Version::parse("0.0.0-0").ok();
+    }
+    // "13" and "13.0" are written for 13.0.0
+    let mut text = text.to_owned();
+    if text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        for _ in text.split('.').count()..3 {
+            text += ".0";
+        }
+    }
+    Version::parse(&text).ok()
 }
 
 /// "< 1.2.3", ">= 1.0.0, <= 2.0.0", "= 1.0.0". None: not understood.
@@ -785,6 +794,14 @@ mod tests {
     }
 
     #[test]
+    fn short_event_versions_are_padded() {
+        let event = BTreeMap::from([("introduced".to_owned(), "13.0".to_owned())]);
+        let (closed, open) = ranges(&[event]).unwrap();
+        assert!(closed.is_empty());
+        assert_eq!(open, Some(version("13.0.0")));
+    }
+
+    #[test]
     fn bounds_table() {
         let v = version;
         for (text, expected) in [
@@ -800,7 +817,12 @@ mod tests {
             ("> 0", Some(vec![(Op::Gt, v("0.0.0-0"))])),
             ("", None),
             ("1.0.0", None),
-            ("< 1.2", None),
+            ("< 1.2", Some(vec![(Op::Lt, v("1.2.0"))])),
+            (
+                ">= 13.0, < 14.2.30",
+                Some(vec![(Op::Ge, v("13.0.0")), (Op::Lt, v("14.2.30"))]),
+            ),
+            ("< 2.x", None),
             ("< 1.0.0 || > 2.0.0", None),
             ("< 1.0.0,", None),
         ] {

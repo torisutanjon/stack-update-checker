@@ -81,10 +81,7 @@ impl scan::Fetch for Network {
         osv::advisory(client, id)
     }
 
-    fn github(
-        &self,
-        packages: &[(PublicName, Version)],
-    ) -> Result<(Vec<Advisory>, bool), net::Error> {
+    fn github(&self, packages: &[(PublicName, Version)]) -> Result<github::Answer, net::Error> {
         let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
         github::advisories(client, packages)
     }

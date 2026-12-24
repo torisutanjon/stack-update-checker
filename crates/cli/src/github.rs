@@ -31,11 +31,14 @@ pub fn chunks(packages: &[(PublicName, Version)]) -> Vec<&[(PublicName, Version)
     out
 }
 
-/// One of `chunks`. The flag is false when there was more than could be read.
+/// The records, whether that is all of them, and why a later page was not read.
+pub type Answer = (Vec<Advisory>, bool, Option<net::Error>);
+
+/// One of `chunks`.
 pub fn advisories(
     client: &net::Client,
     packages: &[(PublicName, Version)],
-) -> Result<(Vec<Advisory>, bool), net::Error> {
+) -> Result<Answer, net::Error> {
     fetch_advisories(client, API, packages)
 }
 
@@ -57,7 +60,7 @@ fn fetch_advisories(
     client: &net::Client,
     base: &str,
     packages: &[(PublicName, Version)],
-) -> Result<(Vec<Advisory>, bool), net::Error> {
+) -> Result<Answer, net::Error> {
     let same = format!("{base}/advisories?");
     let mut next = url(base, packages);
     let mut out = Vec::new();
@@ -65,16 +68,16 @@ fn fetch_advisories(
         let (advisories, link) = match get(client, &next) {
             Ok(got) => got,
             Err(error) if page == 0 => return Err(error),
-            Err(_) => break,
+            Err(error) => return Ok((out, false, Some(error))),
         };
         out.extend(advisories);
         match link {
-            None => return Ok((out, true)),
+            None => return Ok((out, true, None)),
             Some(link) if link.starts_with(&same) => next = link,
             Some(_) => break,
         }
     }
-    Ok((out, false))
+    Ok((out, false, None))
 }
 
 /// One page, and the URL of the next. An unreadable Link header gives an empty one.
@@ -232,7 +235,7 @@ mod tests {
         })
     }
 
-    fn one(record: Value) -> Result<(Vec<Advisory>, bool), net::Error> {
+    fn one(record: Value) -> Result<Answer, net::Error> {
         let body = json!([record]).to_string();
         let (client, _) = server(move |_, _| response("200 OK", "", &body));
         fetch_advisories(&client, TEST_BASE, &[package("a", "1.0.0")])
@@ -266,7 +269,7 @@ mod tests {
             0 => first.clone(),
             _ => response("200 OK", "", &json!([record("GHSA-b")]).to_string()),
         });
-        let (found, whole) = fetch_advisories(&client, TEST_BASE, &packages).unwrap();
+        let (found, whole, _) = fetch_advisories(&client, TEST_BASE, &packages).unwrap();
         assert!(whole);
         assert_eq!(
             found.iter().map(|a| &a.id).collect::<Vec<_>>(),
@@ -304,10 +307,20 @@ mod tests {
                 _ if fails => response("400 Bad Request", "", ""),
                 _ => first.clone(),
             });
-            let (found, whole) = fetch_advisories(&client, TEST_BASE, &packages).unwrap();
+            let (found, whole, _) = fetch_advisories(&client, TEST_BASE, &packages).unwrap();
             assert!(!whole && !found.is_empty(), "{link}");
             assert_eq!(requests.lock().unwrap().len(), requested, "{link}");
         }
+
+        // a limit on a later page is not lost
+        let first = page(&next);
+        let (client, _) = server(move |_, n| match n {
+            0 => first.clone(),
+            _ => response("429 Too Many Requests", "Retry-After: 120\r\n", ""),
+        });
+        let (found, whole, error) = fetch_advisories(&client, TEST_BASE, &packages).unwrap();
+        assert!(!whole && !found.is_empty());
+        assert_eq!(error, Some(net::Error::RateLimited(120)));
 
         let (client, _) = server(|_, _| response("400 Bad Request", "", ""));
         let failed = fetch_advisories(&client, TEST_BASE, &packages);
@@ -316,7 +329,7 @@ mod tests {
 
     #[test]
     fn withdrawn_and_zero_score() {
-        let (found, whole) = one(record("GHSA-a")).unwrap();
+        let (found, whole, _) = one(record("GHSA-a")).unwrap();
         assert!(whole);
         let advisory = &found[0];
         assert!(!advisory.withdrawn);
@@ -342,7 +355,7 @@ mod tests {
 
     #[test]
     fn unparsable_range_is_unclear() {
-        for range in [json!("< 2"), json!(null)] {
+        for range in [json!("< 2.x"), json!(null)] {
             let mut odd = record("GHSA-a");
             odd["vulnerabilities"][0]["vulnerable_version_range"] = range;
             let advisory = one(odd).unwrap().0.remove(0);

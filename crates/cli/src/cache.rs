@@ -208,6 +208,7 @@ impl Cache {
             "hits",
             "advisories",
             "github",
+            "chunks",
             "kev",
         ] {
             evict(&self.root.join(folder));
@@ -515,6 +516,7 @@ mod tests {
             "hits",
             "advisories",
             "github",
+            "chunks",
             "kev",
         ] {
             fs::create_dir_all(cache.root.join(folder)).unwrap();

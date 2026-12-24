@@ -1,6 +1,7 @@
 //! One launch: decide whether a scan is due, run it, return the text to show.
 
 use crate::cache::{self, COOLDOWN, Cache, Start, TTL};
+use crate::github;
 use crate::kev::Kev;
 use crate::net;
 use crate::npm::{self, Dependency, Inventory, Kind, Origin};
@@ -40,10 +41,7 @@ pub trait Fetch: Sync {
     fn affecting(&self, packages: &[(PublicName, Version)]) -> Result<Vec<Found>, net::Error>;
     fn advisory(&self, id: &str) -> Result<Advisory, net::Error>;
     /// GitHub's records naming any of one `github::chunks`, and whether that is all of them.
-    fn github(
-        &self,
-        packages: &[(PublicName, Version)],
-    ) -> Result<(Vec<Advisory>, bool), net::Error>;
+    fn github(&self, packages: &[(PublicName, Version)]) -> Result<github::Answer, net::Error>;
     fn kev(&self, old: Option<&Kev>) -> Result<Kev, net::Error>;
 }
 
@@ -104,10 +102,14 @@ impl Github {
         }
         let result = call();
         if let Err(net::Error::RateLimited(seconds)) = result {
-            let seconds = seconds.clamp(COOLDOWN, TTL);
-            self.limit.fetch_max(seconds, Ordering::Relaxed);
+            self.limited(seconds);
         }
         result
+    }
+
+    pub(crate) fn limited(&self, seconds: u64) {
+        let seconds = seconds.clamp(COOLDOWN, TTL);
+        self.limit.fetch_max(seconds, Ordering::Relaxed);
     }
 
     fn save(self, cache: &Cache, now: u64) {

@@ -143,12 +143,15 @@ fn details(security: &Security) -> Vec<String> {
             version,
             breaking,
             verified,
+            others,
         } => {
             let mut line = format!("Patched: {version}");
             if *breaking {
                 line += " | breaking upgrade";
             }
-            if !verified {
+            if *others {
+                line += " | has other advisories";
+            } else if !verified {
                 line += " | may have other advisories";
             }
             line
@@ -533,6 +536,7 @@ mod tests {
             version: version("2.0.0"),
             breaking,
             verified,
+            others: false,
         }
     }
 
