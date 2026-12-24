@@ -36,18 +36,7 @@ pub struct Client {
 impl Client {
     /// None when a proxy is configured: the caller must skip the network and report coverage.
     pub fn new(env: impl IntoIterator<Item = (OsString, OsString)>) -> Option<Self> {
-        let proxied = env.into_iter().any(|(key, value)| {
-            let proxies = [
-                "proxy",
-                "all_proxy",
-                "https_proxy",
-                "http_proxy",
-                "npm_config_proxy",
-                "npm_config_https_proxy",
-            ];
-            !value.is_empty() && proxies.iter().any(|proxy| key.eq_ignore_ascii_case(proxy))
-        });
-        (!proxied).then(|| Self::build(BASE, true))
+        crate::net::Client::new(env).map(|_| Self::build(BASE, true))
     }
 
     fn build(base: &str, https_only: bool) -> Self {
@@ -276,24 +265,6 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"name\":";
         let (result, _) = fetch(response.to_string(), "a");
         assert_eq!(result, Err(FetchError::Unavailable));
-    }
-
-    #[test]
-    fn proxy_env_disables_client() {
-        let env = |key: &str, value: &str| [(OsString::from(key), OsString::from(value))];
-        for key in [
-            "proxy",
-            "all_proxy",
-            "https_proxy",
-            "http_proxy",
-            "npm_config_proxy",
-            "npm_config_https_proxy",
-        ] {
-            for key in [key.to_owned(), key.to_ascii_uppercase()] {
-                assert!(Client::new(env(&key, "http://p:1")).is_none(), "{key}");
-                assert!(Client::new(env(&key, "")).is_some(), "{key}");
-            }
-        }
     }
 
     #[test]
