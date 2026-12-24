@@ -1,4 +1,4 @@
-//! Decides which names may be sent to the npm registry.
+//! Decides which names may be sent to the npm registry and to other providers.
 
 use crate::npm::{self, Dependency, Origin, ReadError};
 use std::collections::{BTreeMap, HashMap};
@@ -8,13 +8,18 @@ use std::path::Path;
 
 const NPMJS: &str = "https://registry.npmjs.org";
 
-/// May be sent to registry.npmjs.org and nowhere else: a scoped name can still be private.
+/// May be sent to registry.npmjs.org only: a scoped name can still be private, see `public`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NpmName(String);
 
 impl NpmName {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Unscoped npm names are public. `seen`: npm showed this scoped name anonymously.
+    pub fn public(&self, seen: bool) -> Option<PublicName> {
+        (seen || !self.0.starts_with('@')).then(|| PublicName(self.0.clone()))
     }
 
     #[cfg(test)]
@@ -25,6 +30,16 @@ impl NpmName {
 
 impl AsRef<str> for NpmName {
     fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// May be sent to every provider (contract C).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublicName(String);
+
+impl PublicName {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -184,4 +199,18 @@ fn is_npmjs(value: &str) -> bool {
         .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
         .unwrap_or(value);
     unquoted.trim_end_matches('/') == NPMJS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_name_needs_proof() {
+        let plain = NpmName::for_test("a");
+        assert_eq!(plain.public(false).unwrap().as_str(), "a");
+        let scoped = NpmName::for_test("@s/n");
+        assert_eq!(scoped.public(false), None);
+        assert_eq!(scoped.public(true).unwrap().as_str(), "@s/n");
+    }
 }

@@ -37,6 +37,37 @@ pub fn packument(
     fetch(client, BASE, name, old)
 }
 
+/// Does npm show `name` without credentials? Err: no answer, never "no".
+pub fn public(client: &net::Client, name: &NpmName) -> Result<bool, net::Error> {
+    fetch_public(client, BASE, name)
+}
+
+fn fetch_public(client: &net::Client, base: &str, name: &NpmName) -> Result<bool, net::Error> {
+    let name = name.as_str().replace('/', "%2f");
+    let url = format!("{base}/-/package/{name}/dist-tags");
+    let request = Request {
+        url: &url,
+        access: Access::Api,
+        accept: "application/json",
+        limit: 1024 * 1024,
+        etag: None,
+        modified: None,
+        json: None,
+    };
+    let reply = client.send(&request, |body| {
+        let tags: BTreeMap<String, String> = serde_json::from_reader(BufReader::new(body))?;
+        if tags.is_empty() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    });
+    match reply {
+        Ok(_) => Ok(true),
+        Err(net::Error::Status(401 | 404)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn fetch(
     client: &net::Client,
     base: &str,
@@ -202,6 +233,38 @@ mod tests {
             let (result, _) = fetch_one(response(status, "", ""), "a");
             assert_eq!(result, Err(expected), "{status}");
         }
+    }
+
+    fn proof(status: &str, body: &str) -> Result<bool, net::Error> {
+        let (client, _) = registry(response(status, "", body));
+        fetch_public(&client, TEST_BASE, &NpmName::for_test("@s/n"))
+    }
+
+    #[test]
+    fn public_status_table() {
+        assert_eq!(proof("200 OK", r#"{"latest":"1.0.0"}"#), Ok(true));
+        assert_eq!(proof("401 Unauthorized", ""), Ok(false));
+        assert_eq!(proof("404 Not Found", ""), Ok(false));
+        assert_eq!(proof("403 Forbidden", ""), Err(net::Error::Status(403)));
+        assert_eq!(proof("500 Oops", ""), Err(net::Error::Unavailable));
+        assert_eq!(
+            proof("429 Too Many Requests", ""),
+            Err(net::Error::RateLimited(0))
+        );
+        assert_eq!(proof("200 OK", "{}"), Err(net::Error::Invalid));
+        assert_eq!(proof("200 OK", "<html>"), Err(net::Error::Invalid));
+    }
+
+    #[test]
+    fn public_path_is_encoded() {
+        let (client, requests) = registry(response("200 OK", "", r#"{"latest":"1.0.0"}"#));
+        fetch_public(&client, TEST_BASE, &NpmName::for_test("@s/n")).unwrap();
+        let request = requests.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(
+            request.starts_with("get /-/package/@s%2fn/dist-tags http/1.1\r\n"),
+            "{request}"
+        );
+        assert!(!request.contains("authorization"));
     }
 
     #[test]
