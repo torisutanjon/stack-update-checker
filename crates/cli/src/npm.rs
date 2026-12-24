@@ -10,7 +10,8 @@ use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
-const OTHER_LOCKFILES: [&str; 4] = ["yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
+pub(crate) const OTHER_LOCKFILES: [&str; 4] =
+    ["yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

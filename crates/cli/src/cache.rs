@@ -1,0 +1,494 @@
+//! Six-hour cache: decides offline whether a scan is due.
+
+use crate::npm::{self, OTHER_LOCKFILES, ReadError};
+use crate::privacy::{NpmName, Registries};
+use crate::registry::Packument;
+use aws_lc_rs::digest::{Context, Digest, SHA256};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, TryLockError};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const TTL: u64 = 6 * 60 * 60;
+pub const COOLDOWN: u64 = 15 * 60;
+const SCHEMA: u32 = 1;
+const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+#[derive(Serialize, Deserialize)]
+struct Project {
+    schema: u32,
+    fingerprint: String,
+    at: u64,
+    complete: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Package<P> {
+    schema: u32,
+    name: String,
+    at: u64,
+    packument: P, // &Packument to write, Packument to read
+}
+
+#[derive(Debug)]
+pub enum Start {
+    Fresh,
+    Cooldown(u64 /* seconds left */),
+    Busy,
+    Unavailable,
+    Scan(File /* holds the lock */),
+}
+
+pub struct Cache {
+    root: PathBuf,
+    project: String,
+}
+
+pub fn root(env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let var = |name: &str| {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| PathBuf::from(value))
+    };
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| home.join("Library/Caches"))
+    } else {
+        var("XDG_CACHE_HOME")
+            .filter(|path| path.is_absolute())
+            .or_else(|| var("HOME").map(|home| home.join(".cache")))
+    };
+    base.filter(|path| path.is_absolute())
+        .map(|path| path.join("stack-update-checker"))
+}
+
+pub fn fingerprint(dir: &Path, registries: &Registries) -> String {
+    let mut context = Context::new(&SHA256);
+    for part in [
+        &SCHEMA.to_string(),
+        env!("CARGO_PKG_VERSION"),
+        &registries.key(),
+    ] {
+        feed(&mut context, part.as_bytes());
+    }
+    for file in [
+        "package.json",
+        "npm-shrinkwrap.json",
+        "package-lock.json",
+        "node_modules/.package-lock.json",
+    ] {
+        match npm::read(&dir.join(file)) {
+            Ok(bytes) => {
+                context.update(&[1]);
+                feed(&mut context, &bytes);
+            }
+            Err(ReadError::Missing) => context.update(&[0]),
+            Err(_) => context.update(&[2]),
+        }
+    }
+    for file in OTHER_LOCKFILES {
+        context.update(&[u8::from(dir.join(file).exists())]);
+    }
+    hex(context.finish())
+}
+
+/// Length-prefixed, so neighbouring parts cannot run into each other.
+fn feed(context: &mut Context, part: &[u8]) {
+    context.update(&(part.len() as u64).to_le_bytes());
+    context.update(part);
+}
+
+fn hex(digest: Digest) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let mut context = Context::new(&SHA256);
+    context.update(bytes);
+    hex(context.finish())
+}
+
+/// Is a record made at `at` still younger than `ttl`? False if `at` is in the future.
+pub fn young(at: u64, now: u64, ttl: u64) -> bool {
+    now.checked_sub(at).is_some_and(|age| age < ttl)
+}
+
+impl Cache {
+    pub fn new(root: PathBuf, dir: &Path) -> io::Result<Self> {
+        let dir = fs::canonicalize(dir)?;
+        Ok(Self {
+            root,
+            project: sha256(dir.as_os_str().as_encoded_bytes()),
+        })
+    }
+
+    pub fn start(&self, fingerprint: &str, now: u64) -> Start {
+        if let Some(state) = self.state(fingerprint, now) {
+            return state;
+        }
+        let locks = self.root.join("locks");
+        // ponytail: lock files are never evicted (one empty file per project); removing one safely needs a second lock
+        let Ok(lock) = private_dir(&locks).and_then(|()| {
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(locks.join(&self.project))
+        }) else {
+            return Start::Unavailable;
+        };
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Start::Busy,
+            Err(TryLockError::Error(_)) => return Start::Unavailable,
+        }
+        // another process may just have finished
+        self.state(fingerprint, now).unwrap_or(Start::Scan(lock))
+    }
+
+    fn state(&self, fingerprint: &str, now: u64) -> Option<Start> {
+        let record: Project = load(&self.project_path())?;
+        if record.schema != SCHEMA || record.fingerprint != fingerprint {
+            return None;
+        }
+        if record.complete {
+            young(record.at, now, TTL).then_some(Start::Fresh)
+        } else {
+            young(record.at, now, COOLDOWN).then(|| Start::Cooldown(COOLDOWN - (now - record.at)))
+        }
+    }
+
+    /// `fingerprint` must be the one taken before the inventory was read.
+    pub fn finish(
+        &self,
+        lock: File,
+        fingerprint: &str,
+        now: u64,
+        complete: bool,
+    ) -> io::Result<()> {
+        let record = Project {
+            schema: SCHEMA,
+            fingerprint: fingerprint.to_owned(),
+            at: now,
+            complete,
+        };
+        write(&self.project_path(), &record)?;
+        // ponytail: eviction is by age only, no size cap; add one if the cache grows too large
+        for folder in ["projects", "packages"] {
+            evict(&self.root.join(folder));
+        }
+        drop(lock);
+        Ok(())
+    }
+
+    /// Any age: the caller decides whether stale data is usable.
+    pub fn packument(&self, name: &NpmName) -> Option<(u64, Packument)> {
+        let record: Package<Packument> = load(&self.package_path(name))?;
+        (record.schema == SCHEMA && record.name == name.as_str())
+            .then_some((record.at, record.packument))
+    }
+
+    pub fn store(&self, name: &NpmName, packument: &Packument, now: u64) -> io::Result<()> {
+        let record = Package {
+            schema: SCHEMA,
+            name: name.as_str().to_owned(),
+            at: now,
+            packument,
+        };
+        write(&self.package_path(name), &record)
+    }
+
+    fn project_path(&self) -> PathBuf {
+        self.root.join("projects").join(&self.project)
+    }
+
+    // hashed: a name may hold '/' and is not a safe file name
+    fn package_path(&self, name: &NpmName) -> PathBuf {
+        self.root
+            .join("packages")
+            .join(sha256(name.as_str().as_bytes()))
+    }
+}
+
+fn evict(folder: &Path) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let expired = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > KEEP));
+        if expired {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&npm::read(path).ok()?).ok()
+}
+
+fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    private_dir(parent)?;
+    let mut tmp = name.to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = parent.join(tmp);
+    let _ = fs::remove_file(&tmp);
+    let mut file = File::create_new(&tmp)?;
+    let written = serde_json::to_vec(value)
+        .map_err(io::Error::from)
+        .and_then(|bytes| file.write_all(&bytes));
+    drop(file);
+    let renamed = written.and_then(|()| fs::rename(&tmp, path));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    renamed
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semver::Version;
+    use std::collections::BTreeMap;
+    use std::time::SystemTime;
+
+    const NOW: u64 = 1_000_000;
+
+    fn temp(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("suc-cache-{}-{test}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project")).unwrap();
+        dir
+    }
+
+    fn setup(test: &str) -> (PathBuf, Cache) {
+        let dir = temp(test);
+        let cache = Cache::new(dir.join("cache"), &dir.join("project")).unwrap();
+        (dir, cache)
+    }
+
+    fn scan(cache: &Cache, fingerprint: &str, now: u64) -> File {
+        match cache.start(fingerprint, now) {
+            Start::Scan(lock) => lock,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn done(cache: &Cache, fingerprint: &str, at: u64, complete: bool) {
+        let lock = scan(cache, fingerprint, at);
+        cache.finish(lock, fingerprint, at, complete).unwrap();
+    }
+
+    fn packument() -> Packument {
+        let version = |text| Version::parse(text).unwrap();
+        Packument {
+            latest: Some(version("1.0.0")),
+            versions: BTreeMap::from([
+                (version("1.0.0"), false),
+                (version("2.0.0-rc.1+build.5"), true),
+            ]),
+        }
+    }
+
+    fn record(cache: &Cache, folder: &str) -> PathBuf {
+        let mut files = fs::read_dir(cache.root.join(folder)).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        path
+    }
+
+    #[test]
+    fn ttl_boundary() {
+        let (_, cache) = setup("ttl");
+        done(&cache, "f", NOW, true);
+        assert!(matches!(cache.start("f", NOW + TTL - 1), Start::Fresh));
+        assert!(matches!(cache.start("f", NOW + TTL), Start::Scan(_)));
+        assert!(matches!(cache.start("f", NOW - 1), Start::Scan(_)));
+    }
+
+    #[test]
+    fn failure_cools_down() {
+        let (_, cache) = setup("cooldown");
+        done(&cache, "f", NOW, false);
+        assert!(matches!(
+            cache.start("f", NOW + COOLDOWN - 1),
+            Start::Cooldown(1)
+        ));
+        assert!(matches!(cache.start("f", NOW + COOLDOWN), Start::Scan(_)));
+        assert!(matches!(cache.start("g", NOW), Start::Scan(_)));
+    }
+
+    #[test]
+    fn second_start_is_busy() {
+        let (_, cache) = setup("busy");
+        let lock = scan(&cache, "f", NOW);
+        assert!(matches!(cache.start("f", NOW), Start::Busy));
+        drop(lock);
+        assert!(matches!(cache.start("f", NOW), Start::Scan(_)));
+    }
+
+    #[test]
+    fn corrupt_or_old_schema_is_a_miss() {
+        let (_, cache) = setup("corrupt");
+        let name = NpmName::for_test("a");
+        done(&cache, "f", NOW, true);
+        cache.store(&name, &packument(), NOW).unwrap();
+        for folder in ["projects", "packages"] {
+            let path = record(&cache, folder);
+            let good = fs::read_to_string(&path).unwrap();
+            let old = good.replacen("\"schema\":1", "\"schema\":0", 1);
+            assert_ne!(old, good);
+            for bad in [old.as_str(), "{"] {
+                fs::write(&path, bad).unwrap();
+                if folder == "projects" {
+                    assert!(matches!(cache.start("f", NOW), Start::Scan(_)), "{bad}");
+                } else {
+                    assert_eq!(cache.packument(&name), None, "{bad}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fingerprint_tracks_inputs() {
+        let dir = temp("fingerprint").join("project");
+        let env = || {
+            [
+                ("npm_config_userconfig", dir.join("user.npmrc")),
+                ("npm_config_globalconfig", dir.join("global.npmrc")),
+                ("npm_config_local_prefix", dir.clone()),
+                ("npm_execpath", dir.join("npm/bin/npm-cli.js")),
+            ]
+            .map(|(key, value)| (OsString::from(key), value.into_os_string()))
+        };
+        let take = || fingerprint(&dir, &Registries::load(&dir, env()));
+        let mut seen = vec![take()];
+        assert_eq!(take(), seen[0]);
+        assert_eq!(seen[0].len(), 64);
+        fs::create_dir_all(dir.join("node_modules")).unwrap();
+        for (file, contents) in [
+            ("package.json", "{}"),
+            ("npm-shrinkwrap.json", "{}"),
+            ("package-lock.json", "{}"),
+            ("node_modules/.package-lock.json", "{}"),
+            ("yarn.lock", ""),
+            (".npmrc", "registry=https://npm.corp.example/\n"),
+        ] {
+            fs::write(dir.join(file), contents).unwrap();
+            let next = take();
+            assert!(!seen.contains(&next), "{file}");
+            assert_eq!(take(), next, "{file}");
+            seen.push(next);
+        }
+    }
+
+    #[test]
+    fn change_during_scan_is_not_fresh() {
+        let (dir, cache) = setup("change");
+        let project = dir.join("project");
+        let take = || fingerprint(&project, &Registries::load(&project, []));
+        let before = take();
+        let lock = scan(&cache, &before, NOW);
+        fs::write(project.join("package.json"), "{}").unwrap();
+        cache.finish(lock, &before, NOW, true).unwrap();
+        assert!(matches!(cache.start(&take(), NOW), Start::Scan(_)));
+    }
+
+    #[test]
+    fn packument_round_trip() {
+        let (_, cache) = setup("packument");
+        let name = NpmName::for_test("@s/n");
+        cache.store(&name, &packument(), NOW).unwrap();
+        assert_eq!(cache.packument(&name), Some((NOW, packument())));
+        assert_eq!(cache.packument(&NpmName::for_test("other")), None);
+    }
+
+    #[test]
+    fn fresh_start_writes_nothing() {
+        let (dir, cache) = setup("nothing");
+        assert!(!dir.join("cache").exists());
+        done(&cache, "f", NOW, true);
+        fs::remove_dir_all(cache.root.join("locks")).unwrap();
+        assert!(matches!(cache.start("f", NOW), Start::Fresh));
+        assert!(!cache.root.join("locks").exists());
+    }
+
+    #[test]
+    fn eviction() {
+        let (_, cache) = setup("eviction");
+        let month = Duration::from_secs(31 * 24 * 60 * 60);
+        let mut files = Vec::new();
+        for folder in ["projects", "packages"] {
+            fs::create_dir_all(cache.root.join(folder)).unwrap();
+            for (name, age) in [("old", month), ("new", Duration::ZERO)] {
+                let path = cache.root.join(folder).join(name);
+                let file = File::create(&path).unwrap();
+                file.set_modified(SystemTime::now() - age).unwrap();
+                files.push((path, age.is_zero()));
+            }
+        }
+        done(&cache, "f", NOW, true);
+        for (path, kept) in files {
+            assert_eq!(path.exists(), kept, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn root_ignores_relative_paths() {
+        let env = |value: &str| {
+            ["LOCALAPPDATA", "HOME", "XDG_CACHE_HOME"]
+                .map(|key| (OsString::from(key), OsString::from(value)))
+        };
+        assert_eq!(root(&env("relative")), None);
+        assert_eq!(root(&env("")), None);
+        assert_eq!(root(&[]), None);
+        let absolute = std::env::temp_dir();
+        let found = root(&env(absolute.to_str().unwrap())).unwrap();
+        assert!(found.starts_with(&absolute));
+        assert!(found.ends_with("stack-update-checker"));
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            let mut mixed = env("/home/u");
+            mixed[2].1 = "relative".into();
+            assert_eq!(
+                root(&mixed),
+                Some("/home/u/.cache/stack-update-checker".into())
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, cache) = setup("mode");
+        done(&cache, "f", NOW, true);
+        cache
+            .store(&NpmName::for_test("a"), &packument(), NOW)
+            .unwrap();
+        for folder in ["", "locks", "projects", "packages"] {
+            let mode = fs::metadata(cache.root.join(folder))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{folder}");
+        }
+    }
+}

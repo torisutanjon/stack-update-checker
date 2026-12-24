@@ -8,4 +8,5 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 ureq = "~3.6"
-semver = "1"
+semver = { version = "1", features = ["serde"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }

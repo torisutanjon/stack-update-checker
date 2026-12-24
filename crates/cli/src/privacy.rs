@@ -1,7 +1,7 @@
 //! Decides which names may be sent to the npm registry.
 
 use crate::npm::{self, Dependency, Origin, ReadError};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -36,6 +36,16 @@ pub struct Registries(Option<HashMap<String, bool>>);
 impl Registries {
     pub fn load(dir: &Path, env: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         Self(layers(dir, env))
+    }
+
+    /// Effective config in a stable order, for the cache fingerprint.
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{:?}",
+            self.0
+                .as_ref()
+                .map(|map| map.iter().collect::<BTreeMap<_, _>>())
+        )
     }
 
     pub fn classify(&self, dep: &Dependency) -> Privacy {

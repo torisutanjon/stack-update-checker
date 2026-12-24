@@ -2,7 +2,7 @@
 
 use crate::privacy::NpmName;
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::BufReader;
@@ -20,7 +20,7 @@ pub enum FetchError {
     Invalid,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Packument {
     pub latest: Option<Version>, // dist-tags.latest, only if it is in `versions`
     pub versions: BTreeMap<Version, bool>, // value: deprecated
