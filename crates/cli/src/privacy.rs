@@ -42,6 +42,11 @@ impl PublicName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str) -> PublicName {
+        PublicName(name.to_owned())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -2,6 +2,7 @@ pub mod cache;
 pub mod markup;
 pub mod net;
 pub mod npm;
+pub mod osv;
 pub mod pages;
 pub mod privacy;
 pub mod registry;
