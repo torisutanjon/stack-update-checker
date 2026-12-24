@@ -11,6 +11,7 @@ export const VENDORED = '.stack-check/run.mjs';
 export const KEY = 'stackUpdateChecker';
 export const CHECKER = 'stack-check-scan';
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+export const STOP_WAIT_MS = 10000;
 
 export function wrapperFor(script) {
   if (!/^[\w:.-]+$/.test(script)) throw new Error(`unsupported script name "${script}"`);
@@ -165,7 +166,7 @@ function signalTree(app, signal, seen) {
   return below;
 }
 
-export function run(dir, script, args) {
+export function run(dir, script, args, stopWaitMs = STOP_WAIT_MS) {
   const { pkg } = readPkg(dir);
   const original = pkg[KEY]?.originalScripts?.[script];
   if (typeof original !== 'string') {
@@ -207,9 +208,10 @@ export function run(dir, script, args) {
   };
   app.on('exit', (code, signal) => {
     checker?.kill();
-    // ponytail: no deadline, so a descendant that ignores the signal keeps us waiting, like the app itself would
+    // bounded: a descendant may ignore the signal
+    const deadline = Date.now() + stopWaitMs;
     const wait = () => {
-      if (signalled && [...seen].some(alive)) setTimeout(wait, 50);
+      if (signalled && Date.now() < deadline && [...seen].some(alive)) setTimeout(wait, 50);
       else finish(code, signal);
     };
     wait();

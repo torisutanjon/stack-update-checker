@@ -32,10 +32,14 @@ if (APP_MODE === 'cleanup') {
   process.on('SIGTERM', () => setTimeout(() => { writeFileSync('cleaned', ''); process.exit(0); }, 500));
   setTimeout(() => {}, 30000);
 }
+if (APP_MODE === 'stubborn') {
+  process.on('SIGTERM', () => writeFileSync('app.signal', 'SIGTERM'));
+  setTimeout(() => {}, 30000);
+}
 console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), FOO, event: process.env.npm_lifecycle_event, ttyIn: !!process.stdin.isTTY }));
 if (APP_MODE.startsWith('exit:')) process.exit(Number(APP_MODE.slice(5)));
 else if (APP_MODE === 'killself') process.kill(process.pid, 'SIGTERM');
-else if (APP_MODE !== 'wait' && APP_MODE !== 'count' && APP_MODE !== 'cleanup' && !process.stdin.isTTY) process.stdin.pipe(process.stdout);
+else if (APP_MODE !== 'wait' && APP_MODE !== 'count' && APP_MODE !== 'cleanup' && APP_MODE !== 'stubborn' && !process.stdin.isTTY) process.stdin.pipe(process.stdout);
 `;
 
 const FAKE_CHECKER = `#!/usr/bin/env node
@@ -413,6 +417,20 @@ process.kill = (pid, signal) => {
   child.kill('SIGTERM');
   assert.deepEqual(await done, { code: null, signal: 'SIGTERM' });
   await gone(app);
+});
+
+test('21a a descendant that ignores the signal is waited for only so long', async () => {
+  const dir = ready('node app.mjs; true');
+  writeFileSync(join(dir, 'quick.mjs'), `import { run } from './${VENDORED}';\nrun(process.cwd(), 'dev', [], 300);\n`);
+  const child = spawn(process.execPath, ['quick.mjs'], { cwd: dir, env: env({ APP_MODE: 'stubborn' }), stdio: 'ignore' });
+  spawned.add(child.pid);
+  const done = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+  const app = await pidOf(dir, 'app.pid');
+  await sleep(200);
+  child.kill('SIGTERM');
+  assert.deepEqual(await Promise.race([done, sleep(5000, 'still waiting', { ref: false })]), { code: null, signal: 'SIGTERM' });
+  assert.ok(alive(app), 'the descendant was meant to outlive the launcher');
+  process.kill(app, 'SIGKILL');
 });
 
 test('22 init and remove write through a package.json symlink', () => {
