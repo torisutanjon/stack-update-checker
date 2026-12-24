@@ -151,7 +151,20 @@ impl Cache {
             Err(TryLockError::Error(_)) => return Start::Unavailable,
         }
         // another process may just have finished
-        self.state(fingerprint, now).unwrap_or(Start::Scan(lock))
+        if let Some(state) = self.state(fingerprint, now) {
+            return state;
+        }
+        // at 0 is never fresh: only proves the result can be saved, before any request
+        let probe = Project {
+            schema: SCHEMA,
+            fingerprint: fingerprint.to_owned(),
+            at: 0,
+            complete: false,
+        };
+        if write(&self.project_path(), &probe).is_err() {
+            return Start::Unavailable;
+        }
+        Start::Scan(lock)
     }
 
     fn state(&self, fingerprint: &str, now: u64) -> Option<Start> {
@@ -429,6 +442,14 @@ mod tests {
         fs::remove_dir_all(cache.root.join("locks")).unwrap();
         assert!(matches!(cache.start("f", NOW), Start::Fresh));
         assert!(!cache.root.join("locks").exists());
+    }
+
+    #[test]
+    fn unwritable_state_is_unavailable() {
+        let (_, cache) = setup("unwritable");
+        fs::create_dir_all(&cache.root).unwrap();
+        fs::write(cache.root.join("projects"), "").unwrap();
+        assert!(matches!(cache.start("f", NOW), Start::Unavailable));
     }
 
     #[test]
