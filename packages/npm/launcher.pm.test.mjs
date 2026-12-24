@@ -188,3 +188,60 @@ for (const { pm, add, init, dev, uninstall } of PMS) {
     });
   });
 }
+
+const cargo = !spawnSync('cargo', ['--version']).error;
+
+test('built tarballs install and run the real checker', { skip: !cargo && 'cargo not on PATH' }, async (t) => {
+  const out = mkdtempSync(join(root, 'dist-'));
+  const script = fileURLToPath(new URL('../../scripts/build-packages.mjs', import.meta.url));
+  const built = spawnSync('node', [script, '--out', out], { env: { ...process.env, npm_config_cache: join(root, 'npm-cache') }, encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const platform = `${NAME}-${process.platform}-${process.arch}`;
+  const json = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+
+  const meta = json(join(out, platform));
+  assert.deepEqual([meta.os, meta.cpu, meta.preferUnplugged, meta.files], [[process.platform], [process.arch], true, [CHECKER]]);
+  assert.deepEqual(meta.libc, process.platform === 'linux' ? ['glibc'] : undefined);
+  const main = json(join(out, NAME));
+  assert.equal(Object.keys(main.optionalDependencies).length, 6);
+  assert.ok(Object.values(main.optionalDependencies).every((version) => version === main.version));
+  assert.deepEqual([main.private, main.license], [true, 'UNLICENSED']);
+  assert.ok(!('optionalDependencies' in json(fileURLToPath(new URL('.', import.meta.url)))));
+  const platformTgz = join(out, `${platform}-${main.version}.tgz`);
+  assert.ok(built.stdout.includes(platformTgz), built.stdout);
+
+  // the other platforms are not published, so the main package is repacked without them
+  delete main.optionalDependencies;
+  writeFileSync(join(out, NAME, 'package.json'), JSON.stringify(main, null, 2) + '\n');
+  exec(['npm', ['pack', '--pack-destination', out]], join(out, NAME), makeEnv(root));
+  const mainTgz = join(out, `${NAME}-${main.version}.tgz`);
+
+  for (const { pm, add, init, dev } of PMS) {
+    const skip = spawnSync(pm, ['--version'], { cwd: tmpdir() }).error?.code === 'ENOENT' && `${pm} not on PATH`;
+    await t.test(pm, { skip }, async () => {
+      const tmp = mkdtempSync(join(root, 'r-'));
+      const project = join(tmp, 'project');
+      for (const dir of [project, join(tmp, 'home')]) mkdirSync(dir);
+      writeFileSync(join(tmp, '.npmrc'), '');
+      writeFileSync(join(project, 'app.mjs'), 'setInterval(() => {}, 1000);\n');
+      writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'consumer', version: '1.0.0', private: true, scripts: { dev: 'node app.mjs' } }) + '\n');
+      // an unreachable registry: everything must come from the two tarballs
+      const env = { ...makeEnv(tmp), npm_config_registry: 'http://127.0.0.1:9/' };
+      delete env.NODE_ENV;
+      const [bin, argv] = add(platformTgz);
+      exec([bin, [...argv, pm === 'yarn' ? `file:${mainTgz}` : mainTgz]], project, env);
+      exec(init, project, env);
+
+      // the proxy makes the checker skip the network; it dies with the app, so keep the app up until it speaks
+      const child = spawn(...dev, { cwd: project, env: { ...env, HTTPS_PROXY: 'http://127.0.0.1:9' }, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', (data) => (stderr += data));
+      try {
+        await until(() => stderr.includes('[stack-check]'), `no checker output: ${stderr}`);
+      } finally {
+        // only our own detached group
+        if (alive(-child.pid)) process.kill(-child.pid, 'SIGKILL');
+      }
+    });
+  }
+});
