@@ -1680,6 +1680,24 @@ fn partial_hits_are_kept() {
 }
 
 #[test]
+fn partial_github_findings_are_kept() {
+    let fixture = fixture("gh-partial", &["a"]);
+    let record = rated("GHSA-1", Severity::High, "a", 2, &[]);
+    let partial = |_: &[String]| Ok((vec![record.clone()], false, None));
+    let osv = Osv {
+        github: &partial,
+        ..CLEAN
+    };
+    has(&scan_newer(&fixture, &osv).0, ADVISORY);
+    advance(&fixture, TTL);
+    let osv = Osv {
+        github: &|_| Err(net::Error::Unavailable),
+        ..CLEAN
+    };
+    has(&scan_newer(&fixture, &osv).0, ADVISORY);
+}
+
+#[test]
 fn github_limit_on_a_later_page_pauses_and_is_not_stored() {
     let fixture = fixture("gh-page-limit", &["a"]);
     let limited = |_: &[String]| Ok((Vec::new(), false, Some(net::Error::RateLimited(7200))));

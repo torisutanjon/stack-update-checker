@@ -403,12 +403,17 @@ pub(crate) fn survey(
                 if !found.is_empty() || stored.is_some() {
                     let _ = cache.put("github", &key, &found, now());
                 }
-            } else if let Some((_, old)) = stored
-                && !old.is_empty()
-            {
-                stale = true;
-                let new: BTreeSet<String> = found.iter().map(|r| r.id.clone()).collect();
-                found.extend(old.into_iter().filter(|r| !new.contains(&r.id)));
+            } else {
+                if let Some((_, old)) = stored
+                    && !old.is_empty()
+                {
+                    stale = true;
+                    let new: BTreeSet<String> = found.iter().map(|r| r.id.clone()).collect();
+                    found.extend(old.into_iter().filter(|r| !new.contains(&r.id)));
+                }
+                if !found.is_empty() {
+                    let _ = cache.put("github", &key, &found, now());
+                }
             }
             listed.push((found, whole, stale));
         }
