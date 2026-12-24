@@ -111,6 +111,15 @@ fn get(client: &net::Client, url: &str) -> Result<(Vec<Advisory>, Option<String>
     Ok((advisories, next))
 }
 
+#[cfg(test)]
+pub(crate) fn decode(bytes: &[u8]) -> Option<Vec<Advisory>> {
+    let wire: Vec<Wire> = serde_json::from_slice(bytes).ok()?;
+    wire.into_iter()
+        .map(advisory)
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
 #[derive(Deserialize)]
 struct Wire {
     ghsa_id: String,

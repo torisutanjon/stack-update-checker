@@ -36,16 +36,28 @@ fn fetch(client: &net::Client, url: &str, old: Option<&Kev>) -> Result<Kev, net:
     let Some(wire) = reply.value else {
         return old.cloned().ok_or(net::Error::Invalid);
     };
+    let modified = reply.headers.get("last-modified");
+    collect(
+        wire,
+        modified
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    )
+}
+
+fn collect(wire: Wire, modified: Option<String>) -> Result<Kev, net::Error> {
     if wire.vulnerabilities.is_empty() || wire.vulnerabilities.len() != wire.count {
         return Err(net::Error::Invalid);
     }
-    let modified = reply.headers.get("last-modified");
     Ok(Kev {
         cves: wire.vulnerabilities.into_iter().map(|v| v.cve).collect(),
-        modified: modified
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
+        modified,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn decode(bytes: &[u8]) -> Option<Kev> {
+    collect(serde_json::from_slice(bytes).ok()?, None).ok()
 }
 
 #[derive(Deserialize)]

@@ -297,6 +297,15 @@ fn fetch_advisory(client: &net::Client, base: &str, id: &str) -> Result<Advisory
     if wire.id != id {
         return Err(net::Error::Invalid);
     }
+    Ok(record(wire))
+}
+
+#[cfg(test)]
+pub(crate) fn decode(bytes: &[u8]) -> Option<Advisory> {
+    serde_json::from_slice(bytes).ok().map(record)
+}
+
+fn record(wire: Wire) -> Advisory {
     let mut packages: BTreeMap<String, Affected> = BTreeMap::new();
     for entry in wire.affected {
         let Some(package) = entry.package.as_ref().filter(|p| p.ecosystem == "npm") else {
@@ -304,7 +313,7 @@ fn fetch_advisory(client: &net::Client, base: &str, id: &str) -> Result<Advisory
         };
         read_entry(&entry, packages.entry(package.name.clone()).or_default());
     }
-    Ok(Advisory {
+    Advisory {
         id: wire.id,
         aliases: wire.aliases.into_iter().filter(|a| is_id(a)).collect(),
         withdrawn: wire.withdrawn.is_some(),
@@ -318,7 +327,7 @@ fn fetch_advisory(client: &net::Client, base: &str, id: &str) -> Result<Advisory
             .into_iter()
             .filter_map(|severity| Cvss::new(severity.score, None))
             .collect(),
-    })
+    }
 }
 
 #[derive(Deserialize)]

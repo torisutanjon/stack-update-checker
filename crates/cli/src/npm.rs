@@ -520,7 +520,7 @@ pub(crate) fn registry_spec<'a>(key: &'a str, spec: &'a str) -> Option<(&'a str,
 }
 
 /// `direct` holds what workspace members ask for. True: a version 1 lockfile.
-fn parse_lock(bytes: &[u8]) -> Result<(Locked, bool), Gap> {
+pub(crate) fn parse_lock(bytes: &[u8]) -> Result<(Locked, bool), Gap> {
     let invalid = |_: ReadError| Gap::LockfileUnusable(ReadError::Invalid);
     let lockfile: Lockfile = parse(bytes).map_err(invalid)?;
 

@@ -93,7 +93,7 @@ fn title(text: &str) -> String {
 }
 
 /// The headings and same-site links of a page, in document order of their close tags.
-fn html(text: &str, base: &str) -> Vec<Item> {
+pub(crate) fn html(text: &str, base: &str) -> Vec<Item> {
     let (Ok(base_uri), Some(page)) = (base.parse::<Uri>(), clean(base)) else {
         return Vec::new();
     };

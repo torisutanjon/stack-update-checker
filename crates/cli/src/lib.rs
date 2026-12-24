@@ -1,5 +1,7 @@
 pub mod cache;
 pub mod config;
+#[cfg(test)]
+mod fuzz;
 pub mod github;
 pub mod kev;
 mod lockfiles;
