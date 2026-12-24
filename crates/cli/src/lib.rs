@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod markup;
 pub mod net;
 pub mod npm;
 pub mod privacy;
