@@ -1,7 +1,8 @@
 use semver::Version;
 use stack_check_scan::cache::{COOLDOWN, TTL};
+use stack_check_scan::kev::Kev;
 use stack_check_scan::net;
-use stack_check_scan::osv::{Advisory, Affected, Found, Op, Range};
+use stack_check_scan::osv::{Advisory, Affected, Found, Op, Range, Severity};
 use stack_check_scan::pages::{Item, Page};
 use stack_check_scan::privacy::{NpmName, PublicName};
 use stack_check_scan::registry::{FetchError, Packument};
@@ -122,7 +123,12 @@ type PublicAnswer<'a> = &'a (dyn Fn(&str) -> Result<bool, net::Error> + Sync);
 type AffectingAnswer<'a> = &'a (dyn Fn(&[String]) -> Result<Vec<Found>, net::Error> + Sync);
 type AdvisoryAnswer<'a> = &'a (dyn Fn(&str) -> Result<Advisory, net::Error> + Sync);
 
+type GithubAnswer<'a> = &'a (dyn Fn(&[String]) -> Result<(Vec<Advisory>, bool), net::Error> + Sync);
+type KevAnswer<'a> = &'a (dyn Fn() -> Result<Kev, net::Error> + Sync);
+
 struct Osv<'a> {
+    github: GithubAnswer<'a>,
+    kev: KevAnswer<'a>,
     public: PublicAnswer<'a>,
     affecting: AffectingAnswer<'a>,
     advisory: AdvisoryAnswer<'a>,
@@ -134,9 +140,13 @@ struct Asked {
     public: Vec<String>,
     sent: Vec<String>,
     advisories: Vec<String>,
+    github: Vec<String>,
+    kev: usize,
 }
 
 const CLEAN: Osv = Osv {
+    github: &|_| Ok((Vec::new(), true)),
+    kev: &|| Err(net::Error::Unavailable),
     public: &|_| Ok(true),
     affecting: &|sent| Ok(sent.iter().map(|_| found_hits(&[])).collect()),
     advisory: &|_| Err(net::Error::Unavailable),
@@ -207,6 +217,23 @@ impl Fetch for Fake<'_> {
         self.asked.lock().unwrap().advisories.push(id.to_owned());
         (self.osv.advisory)(id)
     }
+
+    fn github(
+        &self,
+        packages: &[(PublicName, Version)],
+    ) -> Result<(Vec<Advisory>, bool), net::Error> {
+        let sent: Vec<_> = packages
+            .iter()
+            .map(|(name, version)| format!("{}@{version}", name.as_str()))
+            .collect();
+        self.asked.lock().unwrap().github.extend(sent.clone());
+        (self.osv.github)(&sent)
+    }
+
+    fn kev(&self, _: Option<&Kev>) -> Result<Kev, net::Error> {
+        self.asked.lock().unwrap().kev += 1;
+        (self.osv.kev)()
+    }
 }
 
 fn launch_all(
@@ -228,10 +255,23 @@ fn launch_crawl(
     site: SiteAnswer,
     page: PageAnswer,
 ) -> (String, Calls) {
+    let (output, calls, _) = launch_fake(fixture, &CLEAN, packument, sources, releases, site, page);
+    (output, calls)
+}
+
+fn launch_fake(
+    fixture: &Fixture,
+    osv: &Osv,
+    packument: PackumentAnswer,
+    sources: SourcesAnswer,
+    releases: ReleasesAnswer,
+    site: SiteAnswer,
+    page: PageAnswer,
+) -> (String, Calls, Asked) {
     let calls = Mutex::new(Calls::default());
     let asked = Mutex::new(Asked::default());
     let fake = Fake {
-        osv: &CLEAN,
+        osv,
         asked: &asked,
         packument,
         sources,
@@ -253,7 +293,12 @@ fn launch_crawl(
     calls.releases.sort();
     calls.sites.sort();
     calls.pages.sort();
-    (output, calls)
+    let mut asked = asked.into_inner().unwrap();
+    asked.public.sort();
+    asked.sent.sort();
+    asked.advisories.sort();
+    asked.github.sort();
+    (output, calls, asked)
 }
 
 /// One launch: the output and the names that reached the packument fetch, sorted.
@@ -916,24 +961,15 @@ fn spent_budget_on_a_website_comes_back_soon() {
 
 /// A launch with the given advisory answers: the output and what was asked about advisories.
 fn launch_osv(fixture: &Fixture, osv: &Osv, packument: PackumentAnswer) -> (String, Asked) {
-    let calls = Mutex::new(Calls::default());
-    let asked = Mutex::new(Asked::default());
-    let fake = Fake {
+    let (output, _, asked) = launch_fake(
+        fixture,
         osv,
-        asked: &asked,
         packument,
-        sources: &|_| Ok(Sources::default()),
-        releases: &|_| Ok(Releases::default()),
-        site: &|_| Ok(Site::default()),
-        page: &|_| Ok(Page::default()),
-        calls: &calls,
-    };
-    let clock = || fixture.clock.get();
-    let output = run(&fixture.project, &fixture.env, false, clock, fake);
-    let mut asked = asked.into_inner().unwrap();
-    asked.public.sort();
-    asked.sent.sort();
-    asked.advisories.sort();
+        &|_| Ok(Sources::default()),
+        &|_| Ok(Releases::default()),
+        &|_| Ok(Site::default()),
+        &|_| Ok(Page::default()),
+    );
     (output, asked)
 }
 
@@ -965,7 +1001,7 @@ fn detail(id: &str) -> Result<Advisory, net::Error> {
         id: id.to_owned(),
         aliases: Vec::new(),
         withdrawn: false,
-        severity: None,
+        severity: Some(Severity::High),
         cvss: Vec::new(),
         packages: ["a", "deep"]
             .map(|name| (name.to_owned(), affected.clone()))
@@ -1000,7 +1036,7 @@ fn transitive_advisory_is_reported_with_its_place() {
     has(
         &output,
         &format!(
-            "\nHIGH  deep 1.0.0 | https://www.npmjs.com/package/deep\n      {ADVISORY}\n      \
+            "\nHIGH  deep 1.0.0 | https://www.npmjs.com/package/deep\n      {ADVISORY} | high\n      \
              Patched: 2.0.0 | breaking upgrade\n      Installed at: node_modules/deep\n"
         ),
     );
@@ -1077,12 +1113,18 @@ fn proofs_are_capped_and_resume() {
 #[test]
 fn osv_failure_is_a_gap_and_retries() {
     let fixture = fixture("osv-down", &["a"]);
+    let github = |_: &[String]| Err(net::Error::Unavailable);
     let osv = Osv {
         affecting: &down,
+        github: &github,
         ..CLEAN
     };
     let (output, _) = scan_newer(&fixture, &osv);
     has(&output, "1 package could not be checked for advisories");
+    has(
+        &output,
+        "1 package not cross-checked with GitHub advisories",
+    );
     has(&output, "0 package versions checked for known advisories");
     has(&output, "Next check: 15m");
     advance(&fixture, COOLDOWN);
@@ -1205,4 +1247,309 @@ fn security_runs_before_packuments() {
         newer()
     });
     assert!(first.load(Ordering::SeqCst));
+}
+
+/// A GitHub or OSV record saying `name` is affected below `below`.
+fn rated(id: &str, severity: Severity, name: &str, below: u64, aliases: &[&str]) -> Advisory {
+    let affected = Affected {
+        any: vec![Range {
+            all: vec![(Op::Lt, Version::new(below, 0, 0))],
+            doubt: Vec::new(),
+        }],
+        unclear: false,
+    };
+    Advisory {
+        id: id.to_owned(),
+        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+        withdrawn: false,
+        packages: [(name.to_owned(), affected)].into(),
+        severity: Some(severity),
+        cvss: Vec::new(),
+    }
+}
+
+fn listing(
+    records: Vec<Advisory>,
+) -> impl Fn(&[String]) -> Result<(Vec<Advisory>, bool), net::Error> + Sync {
+    move |_: &[String]| Ok((records.clone(), true))
+}
+
+#[test]
+fn osv_down_github_still_reports() {
+    let fixture = fixture("gh-alone", &["a"]);
+    let github = listing(vec![rated("GHSA-1", Severity::High, "a", 2, &[])]);
+    let osv = Osv {
+        affecting: &down,
+        github: &github,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, &format!("{ADVISORY} | high"));
+    has(&output, "1 package version checked for known advisories");
+    has(&output, "1 package could not be checked for advisories");
+    has(&output, "Next check: 15m");
+
+    // both down: what GitHub said last is kept
+    advance(&fixture, TTL);
+    let none = |_: &[String]| Err(net::Error::Unavailable);
+    let osv = Osv {
+        affecting: &down,
+        github: &none,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, ADVISORY);
+    has(&output, "advisories of 1 package from an earlier check");
+
+    // GitHub clears it, and it stays cleared
+    advance(&fixture, TTL);
+    assert!(!scan_newer(&fixture, &CLEAN).0.contains("GHSA-1"));
+    advance(&fixture, TTL);
+    let osv = Osv {
+        github: &none,
+        ..CLEAN
+    };
+    assert!(!scan_newer(&fixture, &osv).0.contains("GHSA-1"));
+}
+
+#[test]
+fn github_only_advisory_is_added() {
+    let added = fixture("gh-added", &["a"]);
+    let github = listing(vec![
+        rated("GHSA-2", Severity::Critical, "a", 2, &[]),
+        rated("GHSA-3", Severity::Critical, "other", 2, &[]),
+        rated("GHSA-4", Severity::Critical, "a", 1, &[]),
+    ]);
+    let osv = Osv {
+        github: &github,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&added, &osv);
+    has(&output, "\nHIGH  a 1.0.0");
+    has(&output, "Advisory: GHSA-2 |");
+    has(&output, "Patched: 2.0.0");
+    assert!(
+        !output.contains("GHSA-3") && !output.contains("GHSA-4"),
+        "{output}"
+    );
+
+    // the newer version is reported too; a name in another case is not a "no"
+    let fixture = fixture("gh-no-fix", &["a"]);
+    let github = listing(vec![
+        rated("GHSA-2", Severity::Low, "a", 3, &[]),
+        rated("GHSA-5", Severity::Low, "A", 3, &[]),
+    ]);
+    let osv = Osv {
+        github: &github,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, "May be affected, not confirmed: GHSA-5");
+    assert!(!output.contains("Patched: 2.0.0"), "{output}");
+}
+
+#[test]
+fn withdrawn_on_github_only_drops_that_record() {
+    let fixture = fixture("gh-withdrawn", &["a"]);
+    let gone = |id| Advisory {
+        withdrawn: true,
+        ..rated(id, Severity::Critical, "a", 2, &[])
+    };
+    let github = listing(vec![gone("GHSA-1"), gone("GHSA-2")]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        github: &github,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    has(&output, ADVISORY);
+    assert!(!output.contains("GHSA-2"), "{output}");
+}
+
+#[test]
+fn same_advisory_from_both_sources_is_one() {
+    let fixture = fixture("gh-same", &["a"]);
+    let osv_record = |id: &str| {
+        Ok(Advisory {
+            severity: Some(Severity::Low),
+            ..detail(id)?
+        })
+    };
+    let mut record = rated("GHSA-1", Severity::Critical, "a", 2, &["GHSA-1", "CVE-1"]);
+    record.cvss = serde_json::from_str(r#"[{"vector": "CVSS:3.1/AV:N", "tenths": 98}]"#).unwrap();
+    let github = listing(vec![record]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &osv_record,
+        github: &github,
+        ..CLEAN
+    };
+    let (output, _) = scan_newer(&fixture, &osv);
+    assert_eq!(output.matches("Advisory: ").count(), 1, "{output}");
+    has(
+        &output,
+        "Advisory: GHSA-1 (CVE-1) | https://github.com/advisories/GHSA-1 | critical, CVSS 3.1: 9.8\n",
+    );
+    has(&output, "\nHIGH  a 1.0.0");
+}
+
+fn catalog(cves: &[&str]) -> Result<Kev, net::Error> {
+    Ok(Kev {
+        cves: cves.iter().map(|cve| (*cve).to_owned()).collect(),
+        modified: None,
+    })
+}
+
+const EXPLOITED: &str = "| known exploited (CISA KEV)";
+
+#[test]
+fn kev_marks_only_applicable_cves() {
+    let fixture = fixture("kev-marks", &["a"]);
+    let github = listing(vec![
+        rated("GHSA-1", Severity::Low, "a", 2, &["CVE-1"]),
+        rated("GHSA-3", Severity::Low, "a", 2, &["CVE-3"]),
+    ]);
+    // OSV reports a record whose range says otherwise: not confirmed
+    let unsure = |id: &str| Ok(rated(id, Severity::Low, "a", 1, &["CVE-2"]));
+    let kev = || catalog(&["CVE-1", "CVE-2"]);
+    let affecting = |sent: &[String]| {
+        Ok(sent
+            .iter()
+            .map(|key| match key.as_str() {
+                "a@1.0.0" => found_hits(&["GHSA-2"]),
+                _ => found_hits(&[]),
+            })
+            .collect())
+    };
+    let osv = Osv {
+        affecting: &affecting,
+        advisory: &unsure,
+        github: &github,
+        kev: &kev,
+        ..CLEAN
+    };
+    let (output, asked) = scan_newer(&fixture, &osv);
+    assert_eq!(asked.kev, 1);
+    assert_eq!(output.matches(EXPLOITED).count(), 1, "{output}");
+    has(
+        &output,
+        &format!("GHSA-1 (CVE-1) | https://github.com/advisories/GHSA-1 | low {EXPLOITED}"),
+    );
+    has(&output, "\nHIGH  a 1.0.0");
+}
+
+#[test]
+fn kev_not_asked_without_a_cve() {
+    let fixture = fixture("kev-unasked", &["a"]);
+    let osv = Osv {
+        affecting: &reporting(&["a@1.0.0"]),
+        advisory: &detail,
+        ..CLEAN
+    };
+    let (output, asked) = scan_newer(&fixture, &osv);
+    assert_eq!(asked.kev, 0);
+    assert!(!output.contains("known exploited"), "{output}");
+}
+
+#[test]
+fn kev_failure_is_a_gap() {
+    let github = listing(vec![rated("GHSA-1", Severity::Low, "a", 2, &["CVE-1"])]);
+    let with_cve = Osv {
+        github: &github,
+        ..CLEAN
+    };
+    let missing = fixture("kev-down", &["a"]);
+    let (output, _) = scan_newer(&missing, &with_cve);
+    has(&output, "known exploited list not available");
+    has(&output, "Next check: 6h");
+
+    let budget = || Err(net::Error::Budget);
+    let spent = fixture("kev-budget", &["a"]);
+    let (output, _) = scan_newer(
+        &spent,
+        &Osv {
+            kev: &budget,
+            ..with_cve
+        },
+    );
+    has(&output, "Next check: 15m");
+
+    let kev = || catalog(&["CVE-1"]);
+    let kept = fixture("kev-old", &["a"]);
+    scan_newer(
+        &kept,
+        &Osv {
+            kev: &kev,
+            ..with_cve
+        },
+    );
+    advance(&kept, TTL);
+    let (output, _) = scan_newer(&kept, &with_cve);
+    has(&output, "known exploited list from an earlier check");
+    has(&output, EXPLOITED);
+}
+
+#[test]
+fn github_limit_is_shared_with_releases() {
+    let shared = fixture("gh-limit", &["a"]);
+    let limited = |_: &[String]| Err(net::Error::RateLimited(7200));
+    let osv = Osv {
+        github: &limited,
+        ..CLEAN
+    };
+    let launch = |osv: &Osv| {
+        launch_fake(
+            &shared,
+            osv,
+            &|_, _| newer(),
+            &found,
+            &|_| released("v2.0.0", None),
+            &|_| Ok(Site::default()),
+            &|_| Ok(Page::default()),
+        )
+    };
+    let (output, calls, _) = launch(&osv);
+    assert!(calls.releases.is_empty(), "{:?}", calls.releases);
+    has(
+        &output,
+        "1 package not cross-checked with GitHub advisories",
+    );
+    has(&output, "Next check: 120m");
+
+    // still paused for the next scan
+    write(
+        &shared,
+        &[("a", Some(tarball("a"))), ("b", Some(tarball("b")))],
+        &[],
+    );
+    let (output, calls, asked) = launch(&CLEAN);
+    assert!(asked.github.is_empty() && calls.releases.is_empty());
+    has(
+        &output,
+        "2 packages not cross-checked with GitHub advisories",
+    );
+}
+
+#[test]
+fn private_names_never_reach_github() {
+    let fixture = fixture("gh-private", &[]);
+    let mut entries = vec![
+        ("secret-corp", Some("https://npm.corp.example/x.tgz".into())),
+        ("secret-local", None),
+    ];
+    for name in ["@s/closed", "@s/down", "@s/open", "plain"] {
+        entries.push((name, Some(tarball(name))));
+    }
+    write(&fixture, &entries, &[]);
+    let osv = Osv {
+        public: &|name| match name {
+            "@s/closed" => Ok(false),
+            "@s/down" => Err(net::Error::Status(403)),
+            _ => Ok(true),
+        },
+        ..CLEAN
+    };
+    let (_, asked) = scan_newer(&fixture, &osv);
+    assert_eq!(asked.github, ["@s/open@1.0.0", "plain@1.0.0"]);
 }

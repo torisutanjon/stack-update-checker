@@ -1,6 +1,7 @@
 //! One launch: decide whether a scan is due, run it, return the text to show.
 
 use crate::cache::{self, COOLDOWN, Cache, Start, TTL};
+use crate::kev::Kev;
 use crate::net;
 use crate::npm::{self, Dependency, Inventory, Kind, Origin};
 use crate::osv::{Advisory, Found};
@@ -38,6 +39,12 @@ pub trait Fetch: Sync {
     fn public(&self, name: &NpmName) -> Result<bool, net::Error>;
     fn affecting(&self, packages: &[(PublicName, Version)]) -> Result<Vec<Found>, net::Error>;
     fn advisory(&self, id: &str) -> Result<Advisory, net::Error>;
+    /// GitHub's records naming any of one `github::chunks`, and whether that is all of them.
+    fn github(
+        &self,
+        packages: &[(PublicName, Version)],
+    ) -> Result<(Vec<Advisory>, bool), net::Error>;
+    fn kev(&self, old: Option<&Kev>) -> Result<Kev, net::Error>;
 }
 
 /// Text to print; empty means stay silent.
@@ -72,6 +79,46 @@ pub fn run(
     report.render(color)
 }
 
+/// GitHub counts requests per address: a limit holds for every project here.
+pub(crate) struct Github {
+    paused: u64,
+    limit: AtomicU64, // met in this scan
+}
+
+impl Github {
+    fn load(cache: &Cache, now: u64) -> Self {
+        let until = cache.get::<u64>("hosts", GITHUB);
+        Self {
+            paused: until.map_or(0, |(_, until)| until.saturating_sub(now)),
+            limit: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn ask<T>(
+        &self,
+        call: impl FnOnce() -> Result<T, net::Error>,
+    ) -> Result<T, net::Error> {
+        let wait = self.paused.max(self.limit.load(Ordering::Relaxed));
+        if wait > 0 {
+            return Err(net::Error::RateLimited(wait));
+        }
+        let result = call();
+        if let Err(net::Error::RateLimited(seconds)) = result {
+            let seconds = seconds.clamp(COOLDOWN, TTL);
+            self.limit.fetch_max(seconds, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn save(self, cache: &Cache, now: u64) {
+        let limit = self.limit.into_inner();
+        if limit > 0 {
+            // unsaved only means this process's limit is forgotten
+            let _ = cache.put("hosts", GITHUB, &(now + limit), now);
+        }
+    }
+}
+
 fn check(
     inventory: &Inventory,
     registries: &Registries,
@@ -80,7 +127,8 @@ fn check(
     fetch: &impl Fetch,
 ) -> Report {
     // first: advisories matter most when the request budget runs out
-    let survey = security::survey(inventory, registries, cache, now, fetch);
+    let github = Github::load(cache, now());
+    let survey = security::survey(inventory, registries, cache, now, fetch, &github);
     let mut findings = Vec::new();
     let mut fresh = Vec::new(); // findings from current registry data, by index
     let mut checked = 0;
@@ -196,7 +244,8 @@ fn check(
         }
     }
 
-    let notes = annotate(&mut findings, fresh, cache, now, fetch);
+    let notes = annotate(&mut findings, fresh, cache, now, fetch, &github);
+    github.save(cache, now());
 
     for (n, noun, rest) in [
         (unresolved, "package", " without a resolved version"),
@@ -219,6 +268,11 @@ fn check(
             " could not be checked for advisories",
         ),
         (survey.left, "package", " left for the next advisory check"),
+        (
+            survey.unchecked,
+            "package",
+            " not cross-checked with GitHub advisories",
+        ),
     ] {
         if n > 0 {
             gaps.push(count(n, noun) + rest);
@@ -236,6 +290,7 @@ fn check(
         };
         gaps.push(format!("{} {noun} without details", survey.details));
     }
+    gaps.extend(survey.kev_gap.map(str::to_owned));
     if proxied {
         gaps.push("proxy configured, network skipped".to_owned());
     }
@@ -250,7 +305,9 @@ fn check(
             || notes.left > 0
             || survey.failed > 0
             || survey.left > 0
-            || survey.details > 0)
+            || survey.details > 0
+            || survey.github_left
+            || survey.kev_left)
             .then(|| wait.max(notes.wait).max(survey.wait).clamp(COOLDOWN, TTL)),
     }
 }
@@ -271,6 +328,7 @@ fn annotate(
     cache: &Cache,
     now: &impl Fn() -> u64,
     fetch: &impl Fetch,
+    github: &Github,
 ) -> Notes {
     // MID before LOW: when the budget runs out, the urgent ones have been asked
     fresh.sort_by_key(|&at| findings[at].urgency);
@@ -304,28 +362,14 @@ fn annotate(
     }
     let unknown = unknown.len();
 
-    // GitHub counts requests per address: a limit holds for every project here
-    let paused = cache
-        .get::<u64>("hosts", GITHUB)
-        .map_or(0, |(_, until)| until.saturating_sub(now()));
-    let limit = AtomicU64::new(0);
     let ask = |repo: &String, old: Option<&Releases>| {
-        let github = repo.starts_with("https://github.com/");
-        if github && paused > 0 {
-            return Err(net::Error::RateLimited(paused));
+        if repo.starts_with("https://github.com/") {
+            github.ask(|| fetch.releases(repo, old))
+        } else {
+            fetch.releases(repo, old)
         }
-        let result = fetch.releases(repo, old);
-        if github && let Err(net::Error::RateLimited(seconds)) = result {
-            limit.fetch_max(seconds.clamp(COOLDOWN, TTL), Ordering::Relaxed);
-        }
-        result
     };
     let released = gather(cache, "releases", repos, TTL, now, ask);
-    let limit = limit.into_inner();
-    if limit > 0 {
-        // unsaved only means this process's limit is forgotten
-        let _ = cache.put("hosts", GITHUB, &(now() + limit), now());
-    }
 
     for &at in &fresh {
         let finding = &mut findings[at];

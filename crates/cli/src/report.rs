@@ -1,8 +1,9 @@
 //! What a scan found, and the block of text shown for it.
 
 use crate::npm::Gap;
+use crate::osv::Severity;
 use crate::privacy::NpmName;
-use crate::security::{Advice, Fix, Security};
+use crate::security::{self, Advice, Fix, Security};
 use crate::version::{Assessment, Change, Update};
 use semver::Version;
 
@@ -75,11 +76,8 @@ impl Finding {
     }
 
     pub fn secure(&mut self, security: Security) {
-        let urgency = if security.advice.iter().any(|advice| advice.sure) {
-            Urgency::High
-        } else {
-            Urgency::Mid
-        };
+        let urgency = security.advice.iter().map(security::urgency).min();
+        let urgency = urgency.unwrap_or(Urgency::Mid);
         self.urgency = self.urgency.min(urgency);
         self.security = Some(security);
     }
@@ -218,7 +216,32 @@ fn advisory(advice: &Advice, lines: &mut Vec<String>) {
     } else {
         "May be affected, not confirmed"
     };
-    lines.push(format!("{label}: {id}{cves} | {base}/{id}"));
+    let rating = rating(advice);
+    lines.push(format!("{label}: {id}{cves} | {base}/{id} | {rating}"));
+}
+
+/// "high, CVSS 3.1: 8.1", and whether it is exploited.
+fn rating(advice: &Advice) -> String {
+    let mut text = match advice.severity {
+        None => "severity unknown",
+        Some(Severity::Low) => "low",
+        Some(Severity::Medium) => "medium",
+        Some(Severity::High) => "high",
+        Some(Severity::Critical) => "critical",
+    }
+    .to_owned();
+    if advice.severity.is_some()
+        && let Some(cvss) = &advice.cvss
+        && let Some(tenths) = cvss.tenths
+        && let Some(version) = cvss.vector.strip_prefix("CVSS:")
+        && let Some((version, _)) = version.split_once('/')
+    {
+        text += &format!(", CVSS {version}: {}.{}", tenths / 10, tenths % 10);
+    }
+    if advice.exploited {
+        text += " | known exploited (CISA KEV)";
+    }
+    text
 }
 
 pub struct Report {
@@ -311,6 +334,7 @@ pub fn count(n: usize, noun: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osv::{Cvss, Severity};
     use crate::security::{Advice, Fix};
 
     fn version(text: &str) -> Version {
@@ -485,6 +509,9 @@ mod tests {
             ids: ids.iter().map(|id| (*id).to_owned()).collect(),
             sure,
             malicious,
+            severity: Some(Severity::High),
+            cvss: None,
+            exploited: false,
         }
     }
 
@@ -522,8 +549,15 @@ mod tests {
                 security(
                     vec![
                         advice(&["MAL-1"], true, true),
-                        advice(&["GHSA-x", "CVE-1", "CVE-2"], true, false),
-                        advice(&["OSV-z"], false, false),
+                        Advice {
+                            cvss: Cvss::new("CVSS:3.1/AV:N".to_owned(), Some(81)),
+                            exploited: true,
+                            ..advice(&["GHSA-x", "CVE-1", "CVE-2"], true, false)
+                        },
+                        Advice {
+                            severity: None,
+                            ..advice(&["OSV-z"], false, false)
+                        },
                     ],
                     fix(false, true),
                     &[
@@ -551,8 +585,9 @@ mod tests {
         report.advised = 3;
         let mut capped = String::new();
         for i in 0..5 {
-            capped +=
-                &format!("      Advisory: GHSA-{i} | https://github.com/advisories/GHSA-{i}\n");
+            capped += &format!(
+                "      Advisory: GHSA-{i} | https://github.com/advisories/GHSA-{i} | high\n"
+            );
         }
         assert_eq!(
             report.render(false),
@@ -561,8 +596,8 @@ mod tests {
                  HIGH  a 1.0.0 | https://www.npmjs.com/package/a\n      \
                  Malicious package: MAL-1 | https://osv.dev/vulnerability/MAL-1\n      \
                  Action: remove this version\n      \
-                 Advisory: GHSA-x (CVE-1, CVE-2) | https://github.com/advisories/GHSA-x\n      \
-                 May be affected, not confirmed: OSV-z | https://osv.dev/vulnerability/OSV-z\n      \
+                 Advisory: GHSA-x (CVE-1, CVE-2) | https://github.com/advisories/GHSA-x | high, CVSS 3.1: 8.1 | known exploited (CISA KEV)\n      \
+                 May be affected, not confirmed: OSV-z | https://osv.dev/vulnerability/OSV-z | severity unknown\n      \
                  Patched: 2.0.0 | breaking upgrade | may have other advisories\n      \
                  Installed at: node_modules/a, node_modules/b, node_modules/c (+2 more) | development only\n\
                  HIGH  c 1.0.0 -> 1.0.1 | patch release | https://www.npmjs.com/package/c\n\
@@ -570,7 +605,7 @@ mod tests {
                  2 more advisories\n      \
                  No patched version published | see the advisory\n\
                  MID   b 1.0.0 | https://www.npmjs.com/package/b\n      \
-                 May be affected, not confirmed: GHSA-z | https://github.com/advisories/GHSA-z\n      \
+                 May be affected, not confirmed: GHSA-z | https://github.com/advisories/GHSA-z | high\n      \
                  Patched version unknown | see the advisory\n      \
                  Installed at: node_modules/b\n\
                  1 package version checked on the npm registry | 3 package versions checked for known advisories\n\

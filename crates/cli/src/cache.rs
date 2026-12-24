@@ -14,7 +14,7 @@ use std::time::Duration;
 
 pub const TTL: u64 = 6 * 60 * 60;
 pub const COOLDOWN: u64 = 15 * 60;
-const SCHEMA: u32 = 5;
+const SCHEMA: u32 = 6;
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
@@ -207,6 +207,8 @@ impl Cache {
             "public",
             "hits",
             "advisories",
+            "github",
+            "kev",
         ] {
             evict(&self.root.join(folder));
         }
@@ -399,7 +401,7 @@ mod tests {
         for folder in ["projects", "packages"] {
             let path = record(&cache, folder);
             let good = fs::read_to_string(&path).unwrap();
-            let old = good.replacen("\"schema\":5", "\"schema\":1", 1);
+            let old = good.replacen("\"schema\":6", "\"schema\":1", 1);
             assert_ne!(old, good);
             for bad in [old.as_str(), "{"] {
                 fs::write(&path, bad).unwrap();
@@ -512,6 +514,8 @@ mod tests {
             "public",
             "hits",
             "advisories",
+            "github",
+            "kev",
         ] {
             fs::create_dir_all(cache.root.join(folder)).unwrap();
             for (name, age) in [("old", month), ("new", Duration::ZERO)] {

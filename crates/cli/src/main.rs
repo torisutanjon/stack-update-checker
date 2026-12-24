@@ -1,11 +1,12 @@
 use semver::Version;
+use stack_check_scan::kev::{self, Kev};
 use stack_check_scan::osv::{self, Advisory, Found};
 use stack_check_scan::pages::{self, Page};
 use stack_check_scan::privacy::{NpmName, PublicName};
 use stack_check_scan::registry::{self, FetchError, Packument};
 use stack_check_scan::releases::{self, Releases};
 use stack_check_scan::sources::{self, Site, Sources};
-use stack_check_scan::{net, scan};
+use stack_check_scan::{github, net, scan};
 use std::io::{IsTerminal, Write, stderr, stdout};
 use std::process::ExitCode;
 use std::sync::LazyLock;
@@ -78,6 +79,19 @@ impl scan::Fetch for Network {
     fn advisory(&self, id: &str) -> Result<Advisory, net::Error> {
         let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
         osv::advisory(client, id)
+    }
+
+    fn github(
+        &self,
+        packages: &[(PublicName, Version)],
+    ) -> Result<(Vec<Advisory>, bool), net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        github::advisories(client, packages)
+    }
+
+    fn kev(&self, old: Option<&Kev>) -> Result<Kev, net::Error> {
+        let client = self.0.as_ref().ok_or(net::Error::Blocked)?;
+        kev::catalog(client, old)
     }
 }
 

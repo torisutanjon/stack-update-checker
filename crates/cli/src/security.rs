@@ -1,12 +1,15 @@
 //! What OSV hits mean for one installed version, and which versions could fix it.
 
-use crate::cache::Cache;
+use crate::cache::{Cache, TTL};
+use crate::github;
+use crate::kev::Kev;
 use crate::net;
 use crate::npm::{Inventory, Kind, Origin};
-use crate::osv::{Advisory, CHUNK, Found};
+use crate::osv::{Advisory, CHUNK, Cvss, Found, Severity};
 use crate::privacy::{NpmName, Privacy, PublicName, Registries};
 use crate::registry::Packument;
-use crate::scan::{Fetch, gather};
+use crate::report::Urgency;
+use crate::scan::{Fetch, Github, gather};
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -14,12 +17,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROOFS: usize = 50; // scoped names asked about per scan
 const PROOF_TTL: u64 = 30 * 24 * 60 * 60;
+const CHUNKS: usize = 10; // GitHub requests for advisories per scan, before paging
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advice {
     pub ids: Vec<String>, // GHSA, CVE, MAL, others
     pub sure: bool,
     pub malicious: bool,
+    pub severity: Option<Severity>,
+    pub cvss: Option<Cvss>, // the highest score
+    pub exploited: bool,    // listed by CISA KEV
+}
+
+pub fn urgency(advice: &Advice) -> Urgency {
+    if !advice.sure {
+        return Urgency::Mid;
+    }
+    if advice.exploited || advice.malicious {
+        return Urgency::High;
+    }
+    match advice.severity {
+        Some(Severity::Critical | Severity::High) => Urgency::High,
+        Some(Severity::Low) => Urgency::Low,
+        Some(Severity::Medium) | None => Urgency::Mid,
+    }
+}
+
+fn highest<'a>(scores: impl IntoIterator<Item = &'a Cvss>) -> Option<Cvss> {
+    scores.into_iter().max_by_key(|cvss| cvss.tenths).cloned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,31 +68,40 @@ pub struct Security {
 
 /// One entry per advisory: records sharing an id or alias are the same one. A record None is not loaded.
 pub fn group(name: &str, version: &Version, hits: &[(String, Option<Advisory>)]) -> Vec<Advice> {
-    let mut groups: Vec<(BTreeSet<&str>, bool, bool)> = Vec::new();
+    let mut groups: Vec<(BTreeSet<&str>, Advice)> = Vec::new(); // ids are filled in last
     for (id, record) in hits {
         if record.as_ref().is_some_and(|record| record.withdrawn) {
             continue;
         }
-        let mut sure = record
+        let sure = record
             .as_ref()
             .is_none_or(|record| record.affects(name, version) == Some(true));
-        let mut malicious = sure && id.starts_with("MAL-");
+        let mut advice = Advice {
+            ids: Vec::new(),
+            sure,
+            malicious: sure && id.starts_with("MAL-"),
+            severity: record.as_ref().and_then(Advisory::worst),
+            cvss: highest(record.iter().flat_map(|r| &r.cvss)),
+            exploited: false,
+        };
         let mut ids = BTreeSet::from([id.as_str()]);
         ids.extend(record.iter().flat_map(|r| &r.aliases).map(String::as_str));
-        groups.retain(|(other, other_sure, other_malicious)| {
+        groups.retain(|(other, one)| {
             let apart = other.is_disjoint(&ids);
             if !apart {
                 ids.extend(other);
-                sure |= other_sure;
-                malicious |= other_malicious;
+                advice.sure |= one.sure;
+                advice.malicious |= one.malicious;
+                advice.severity = advice.severity.max(one.severity);
+                advice.cvss = highest(advice.cvss.iter().chain(&one.cvss));
             }
             apart
         });
-        groups.push((ids, sure, malicious));
+        groups.push((ids, advice));
     }
     let mut advice: Vec<Advice> = groups
         .into_iter()
-        .map(|(ids, sure, malicious)| {
+        .map(|(ids, mut advice)| {
             let mut ids: Vec<String> = ids.into_iter().map(str::to_owned).collect();
             let kinds = ["GHSA-", "CVE-", "MAL-"];
             // stable: the set already gave name order
@@ -75,11 +109,8 @@ pub fn group(name: &str, version: &Version, hits: &[(String, Option<Advisory>)])
                 let kind = kinds.iter().position(|kind| id.starts_with(kind));
                 kind.unwrap_or(kinds.len())
             });
-            Advice {
-                ids,
-                sure,
-                malicious,
-            }
+            advice.ids = ids;
+            advice
         })
         .collect();
     advice.sort_by(|a, b| (!a.malicious, !a.sure, &a.ids).cmp(&(!b.malicious, !b.sure, &b.ids)));
@@ -156,6 +187,11 @@ pub(crate) struct Survey {
     pub(crate) stale: usize,
     pub(crate) details: usize, // advisories without a record
     pub(crate) wait: u64,
+    pub(crate) unchecked: usize,  // not cross-checked with GitHub
+    pub(crate) github_left: bool, // some of those for budget or rate limit
+    pub(crate) kev: Option<Kev>,
+    pub(crate) kev_gap: Option<&'static str>,
+    pub(crate) kev_left: bool,
 }
 
 struct Installed {
@@ -164,13 +200,14 @@ struct Installed {
     direct: bool,
 }
 
-/// Asks OSV about every installed version whose name may leave the machine.
+/// Asks OSV and GitHub about every installed version whose name may leave the machine.
 pub(crate) fn survey(
     inventory: &Inventory,
     registries: &Registries,
     cache: &Cache,
     now: &impl Fn() -> u64,
     fetch: &impl Fetch,
+    github: &Github,
 ) -> Survey {
     let mut out = Survey::default();
 
@@ -245,7 +282,7 @@ pub(crate) fn survey(
         }
     }
 
-    let mut keys = Vec::new(); // per package, "id@modified"
+    let mut keys = Vec::new(); // per package: "id@modified", whole, stale
     for chunk in packages.chunks(CHUNK) {
         let query: Vec<_> = chunk
             .iter()
@@ -261,12 +298,13 @@ pub(crate) fn survey(
                 Err(_) => (Vec::new(), false),
             };
             match &answer {
-                _ if whole => out.checked += 1,
+                _ if whole => {}
                 Err(net::Error::Budget | net::Error::RateLimited(_)) => out.left += 1,
                 _ => out.failed += 1,
             }
             let key = format!("{}@{version}", name.as_str());
             let stored = cache.get::<Vec<String>>("hits", &key);
+            let mut stale = false;
             if whole {
                 // an old record is overwritten, so a cleared hit stays cleared
                 if !hits.is_empty() || stored.is_some() {
@@ -275,26 +313,89 @@ pub(crate) fn survey(
             } else if let Some((_, old)) = stored
                 && !old.is_empty()
             {
-                out.stale += 1;
+                stale = true;
                 let new: BTreeSet<String> = hits.iter().map(|hit| id(hit).to_owned()).collect();
                 hits.extend(old.into_iter().filter(|hit| !new.contains(id(hit))));
             }
-            keys.push(hits);
+            keys.push((hits, whole, stale));
+        }
+    }
+
+    // GitHub: what OSV missed or rates differently
+    let query: Vec<_> = packages
+        .iter()
+        .map(|(_, version, public, _)| (public.clone(), version.clone()))
+        .collect();
+    let mut listed = Vec::new(); // per package, GitHub's records
+    for (at, chunk) in github::chunks(&query).into_iter().enumerate() {
+        let answer = if at < CHUNKS {
+            github.ask(|| fetch.github(chunk))
+        } else {
+            Err(net::Error::Budget)
+        };
+        if let Err(net::Error::RateLimited(seconds)) = answer {
+            out.wait = out.wait.max(seconds);
+        }
+        let (records, whole) = match &answer {
+            Ok((records, whole)) => (records.as_slice(), *whole),
+            Err(_) => (&[][..], false),
+        };
+        for (public, version) in chunk {
+            let name = public.as_str();
+            // another case of the name is kept: `affects` then cannot tell
+            let mut found: Vec<Advisory> = records
+                .iter()
+                .filter(|record| {
+                    let mut named = record.packages.keys();
+                    named.any(|key| key.eq_ignore_ascii_case(name))
+                        && record.affects(name, version) != Some(false)
+                })
+                .cloned()
+                .collect();
+            if !whole {
+                out.unchecked += 1;
+                out.github_left |=
+                    matches!(answer, Err(net::Error::Budget | net::Error::RateLimited(_)));
+            }
+            let key = format!("{name}@{version}");
+            let stored = cache.get::<Vec<Advisory>>("github", &key);
+            let mut stale = false;
+            if whole {
+                if !found.is_empty() || stored.is_some() {
+                    let _ = cache.put("github", &key, &found, now());
+                }
+            } else if let Some((_, old)) = stored
+                && !old.is_empty()
+            {
+                stale = true;
+                let new: BTreeSet<String> = found.iter().map(|r| r.id.clone()).collect();
+                found.extend(old.into_iter().filter(|r| !new.contains(&r.id)));
+            }
+            listed.push((found, whole, stale));
         }
     }
 
     let ask = |key: &String, _: Option<&Advisory>| fetch.advisory(id(key));
-    let wanted = keys.iter().flatten().cloned().collect();
-    let records = gather(cache, "advisories", wanted, u64::MAX, now, ask);
-    out.details = records.failed + records.left;
-    out.wait = out.wait.max(records.wait);
+    let wanted = keys.iter().flat_map(|(hits, ..)| hits).cloned().collect();
+    let details = gather(cache, "advisories", wanted, u64::MAX, now, ask);
+    out.details = details.failed + details.left;
+    out.wait = out.wait.max(details.wait);
 
-    for ((name, version, public, entry), keys) in packages.into_iter().zip(keys) {
-        let hits: Vec<_> = keys
+    let mut cve = false;
+    let answers = keys.into_iter().zip(listed);
+    for ((name, version, public, entry), (osv, gh)) in packages.into_iter().zip(answers) {
+        let ((keys, osv_whole, osv_stale), (records, gh_whole, gh_stale)) = (osv, gh);
+        out.checked += usize::from(osv_whole || gh_whole);
+        out.stale += usize::from(osv_stale || gh_stale);
+        let mut hits: Vec<_> = keys
             .iter()
-            .map(|key| (id(key).to_owned(), records.got.get(key).cloned()))
+            .map(|key| (id(key).to_owned(), details.got.get(key).cloned()))
             .collect();
-        if !group(name.as_str(), &version, &hits).is_empty() {
+        hits.extend(records.into_iter().map(|r| (r.id.clone(), Some(r))));
+        let advice = group(name.as_str(), &version, &hits);
+        if !advice.is_empty() {
+            let mut ids = advice.iter().flat_map(|advice| &advice.ids);
+            cve |= ids.any(|id| id.starts_with("CVE-"));
             let package = Package {
                 public,
                 hits,
@@ -303,6 +404,18 @@ pub(crate) fn survey(
             };
             out.flagged.insert((name, version), package);
         }
+    }
+    if cve {
+        let ask = |_: &String, old: Option<&Kev>| fetch.kev(old);
+        let mut kev = gather(cache, "kev", vec!["cisa".to_owned()], TTL, now, ask);
+        out.wait = out.wait.max(kev.wait);
+        out.kev_left = kev.left > 0;
+        out.kev = kev.got.remove("cisa");
+        out.kev_gap = match (&out.kev, kev.fresh) {
+            (None, _) => Some("known exploited list not available"),
+            (Some(_), 0) => Some("known exploited list from an earlier check"),
+            _ => None,
+        };
     }
     out
 }
@@ -373,8 +486,16 @@ pub(crate) fn resolve<'a>(
                 }
             }
         };
+        let mut advice = group(name.as_str(), installed, &package.hits);
+        for one in &mut advice {
+            one.exploited = one.sure
+                && survey
+                    .kev
+                    .as_ref()
+                    .is_some_and(|kev| one.ids.iter().any(|id| kev.cves.contains(id)));
+        }
         let security = Security {
-            advice: group(name.as_str(), installed, &package.hits),
+            advice,
             fix,
             places: package.places.clone(),
             dev: package.dev,
@@ -388,6 +509,8 @@ pub(crate) fn resolve<'a>(
 mod tests {
     use super::*;
     use crate::osv::{Affected, Op, Range};
+    use crate::report::Finding;
+    use crate::version::{Assessment, Change, Update};
 
     fn version(text: &str) -> Version {
         Version::parse(text).unwrap()
@@ -426,7 +549,69 @@ mod tests {
             ids: ids.iter().map(|id| (*id).to_owned()).collect(),
             sure,
             malicious,
+            severity: None,
+            cvss: None,
+            exploited: false,
         }
+    }
+
+    #[test]
+    fn urgency_table() {
+        use Severity::{Critical, High, Low, Medium};
+        let rated = |severity| Advice {
+            severity,
+            ..advice(&["GHSA-a"], true, false)
+        };
+        let exploited = Advice {
+            exploited: true,
+            ..rated(Some(Low))
+        };
+        let unsure = Advice {
+            sure: false,
+            ..rated(Some(Critical))
+        };
+        for (advice, expected) in [
+            (exploited, Urgency::High),
+            (rated(Some(Critical)), Urgency::High),
+            (rated(Some(High)), Urgency::High),
+            (advice(&["MAL-a"], true, true), Urgency::High),
+            (rated(Some(Medium)), Urgency::Mid),
+            (rated(None), Urgency::Mid),
+            (rated(Some(Low)), Urgency::Low),
+            (unsure, Urgency::Mid),
+        ] {
+            assert_eq!(urgency(&advice), expected, "{advice:?}");
+        }
+
+        // the update rows: major, minor, deprecation, patch
+        let name = || NpmName::for_test("a");
+        for (change, deprecated, expected) in [
+            (Change::Major, false, Urgency::Mid),
+            (Change::Minor, false, Urgency::Mid),
+            (Change::Patch, true, Urgency::Mid),
+            (Change::Patch, false, Urgency::Low),
+        ] {
+            let assessment = Assessment {
+                deprecated: Some(deprecated),
+                latest: Some(Update {
+                    version: version("2.0.0"),
+                    change,
+                }),
+                compatible: None,
+            };
+            let finding = Finding::new(name(), version("1.0.0"), assessment).unwrap();
+            assert_eq!(finding.urgency, expected);
+        }
+
+        // highest wins, and a development dependency is not downgraded
+        let security = Security {
+            advice: vec![rated(Some(Low)), rated(Some(High))],
+            fix: Fix::None,
+            places: Vec::new(),
+            dev: true,
+        };
+        let finding = Finding::advised(name(), version("1.0.0"), security);
+        assert_eq!(finding.urgency, Urgency::High);
     }
 
     fn grouped(hits: &[(String, Option<Advisory>)]) -> Vec<Advice> {

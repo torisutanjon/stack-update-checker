@@ -18,6 +18,11 @@ For maintainers implementing network code. All facts checked live on 2026-12-22,
 
 Observed:
 
+- GitHub `affects`: about 230 names in one URL work, 280 gave 414; requests are kept to 7000 bytes. At most 10 requests and 3 pages each per scan.
+- GitHub advisories include withdrawn ones, with `withdrawn_at` set. A missing CVSS score is `0.0` with a null vector.
+- GitHub advisories page with a `Link` header whose `next` URL carries `after=`.
+- GitHub advisory data is CC-BY 4.0: attribute it. Use stays within the AUP. Advisories and releases share the 60/h quota and one machine-wide pause.
+- KEV: `If-Modified-Since` gives 304; the body has `count`, checked against the entries.
 - OSV batch: a package without advisories is answered with `{}`.
 - OSV `modified` differs in precision between the batch and the detail reply: compare neither with the other.
 - OSV `severity[].score` is a CVSS vector, not a number; the label is in `database_specific.severity`.
