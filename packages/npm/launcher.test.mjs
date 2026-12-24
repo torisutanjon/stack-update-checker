@@ -28,10 +28,14 @@ if (APP_MODE === 'count') {
   writeFileSync('app.ready', '');
   setTimeout(() => {}, 10000);
 }
+if (APP_MODE === 'cleanup') {
+  process.on('SIGTERM', () => setTimeout(() => { writeFileSync('cleaned', ''); process.exit(0); }, 500));
+  setTimeout(() => {}, 30000);
+}
 console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), FOO, event: process.env.npm_lifecycle_event, ttyIn: !!process.stdin.isTTY }));
 if (APP_MODE.startsWith('exit:')) process.exit(Number(APP_MODE.slice(5)));
 else if (APP_MODE === 'killself') process.kill(process.pid, 'SIGTERM');
-else if (APP_MODE !== 'wait' && APP_MODE !== 'count' && !process.stdin.isTTY) process.stdin.pipe(process.stdout);
+else if (APP_MODE !== 'wait' && APP_MODE !== 'count' && APP_MODE !== 'cleanup' && !process.stdin.isTTY) process.stdin.pipe(process.stdout);
 `;
 
 const FAKE_CHECKER = `#!/usr/bin/env node
@@ -252,6 +256,17 @@ for (const dev of ['node app.mjs', 'true && node app.mjs']) {
     await gone(child.pid, app, checker);
   });
 }
+
+test("9a launcher waits for the app's cleanup", async () => {
+  const dir = ready('true && node app.mjs');
+  const { child, done } = start(dir, { APP_MODE: 'cleanup' });
+  const app = await pidOf(dir, 'app.pid');
+  await sleep(200);
+  child.kill('SIGTERM');
+  assert.deepEqual(await done, { code: null, signal: 'SIGTERM' });
+  assert.ok(existsSync(join(dir, 'cleaned')), 'launcher left before the app cleaned up');
+  await gone(app);
+});
 
 test('9b Ctrl+C from a terminal reaches the app exactly once', async (t) => {
   if (spawnSync('script', ['--version']).status !== 0) return t.skip('no util-linux script');

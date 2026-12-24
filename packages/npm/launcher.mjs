@@ -131,9 +131,23 @@ function descendants(pid) {
   }
 }
 
-// the shell may stay between us and the app, so signal everything below it
-function signalTree(app, signal) {
-  const below = descendants(app.pid); // before any kill: orphans get reparented
+// kill(0) also succeeds on a zombie, which nothing may ever reap (a container without an init)
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false; // gone, or the pid now belongs to someone else
+  }
+  try {
+    return !readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ');
+  } catch {
+    return true; // no /proc
+  }
+}
+
+// the shell may stay between us and the app, so signal everything below it, now or seen before
+function signalTree(app, signal, seen) {
+  const below = new Set([...seen, ...descendants(app.pid)]); // before any kill: orphans get reparented
   app.kill(signal);
   for (const pid of below) {
     try {
@@ -142,6 +156,7 @@ function signalTree(app, signal) {
       if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error;
     }
   }
+  return below;
 }
 
 export function run(dir, script, args) {
@@ -165,20 +180,32 @@ export function run(dir, script, args) {
       // the checker must never affect the app
     }
   }
+  const seen = new Set();
+  let signalled = false;
   const forwards = SIGNALS.map((signal) => [
     signal,
     () => {
-      // Ctrl+C already reached the whole terminal group; listening alone keeps us waiting
-      if (signal !== 'SIGINT' || !process.stdin.isTTY) signalTree(app, signal);
+      signalled = true;
+      // Ctrl+C already reached the whole terminal group; only note who has to finish
+      const direct = signal !== 'SIGINT' || !process.stdin.isTTY;
+      for (const pid of direct ? signalTree(app, signal, seen) : descendants(app.pid)) seen.add(pid);
     },
   ]);
   for (const [signal, forward] of forwards) process.on(signal, forward);
-  app.on('exit', (code, signal) => {
-    checker?.kill();
+  const finish = (code, signal) => {
     if (!signal) process.exit(code);
     for (const [name, forward] of forwards) process.off(name, forward);
     process.exitCode = 128 + constants.signals[signal]; // used only if the signal does not end us
     process.kill(process.pid, signal);
+  };
+  app.on('exit', (code, signal) => {
+    checker?.kill();
+    // ponytail: no deadline, so a descendant that ignores the signal keeps us waiting, like the app itself would
+    const wait = () => {
+      if (signalled && [...seen].some(alive)) setTimeout(wait, 50);
+      else finish(code, signal);
+    };
+    wait();
   });
   app.on('error', (error) => {
     console.error(`stack-check: ${error.message}`);
