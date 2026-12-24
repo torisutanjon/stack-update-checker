@@ -10,6 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { isolatedEnv } from '../../scripts/probe-install-hooks.mjs';
 import { CHECKER, KEY, NAME, wrapperFor } from './launcher.mjs';
 
+const WIN = process.platform === 'win32';
+// DEV is sh syntax, the fake checker a shebang script, and the signal tests kill process groups
+const POSIX = WIN && 'POSIX only: sh script, shebang checker, process groups';
 const DEV = 'FOO=1 node app.mjs "$npm_lifecycle_event" && echo "$0 $FOO"';
 const ARGS = ['a', 'b c'];
 // prints its args; SC_EXPECT waits for the checker (it is killed when the app exits), SC_WAIT hangs
@@ -67,7 +70,9 @@ function makeEnv(tmp) {
 }
 
 function exec([bin, argv], cwd, env) {
-  const result = spawnSync(bin, argv, { cwd, env, encoding: 'utf8', timeout: 120_000 });
+  // npm is npm.cmd on Windows, and Node starts a .cmd only through a shell, which needs quotes
+  const [file, args] = WIN && bin === 'npm' ? ['npm.cmd', argv.map((arg) => `"${arg}"`)] : [bin, argv];
+  const result = spawnSync(file, args, { cwd, env, encoding: 'utf8', timeout: 120_000, shell: file !== bin });
   assert.equal(result.status, 0, `${bin} ${argv.join(' ')}: ${result.error?.message ?? result.stderr}`);
   return result.stdout;
 }
@@ -117,7 +122,7 @@ after(() => rmSync(root, { recursive: true, force: true }));
 
 for (const { pm, add, init, dev, uninstall } of PMS) {
   const probe = spawnSync(pm, ['--version'], { cwd: tmpdir(), encoding: 'utf8' });
-  const skip = probe.error?.code === 'ENOENT' && `${pm} not on PATH`;
+  const skip = POSIX || (probe.error?.code === 'ENOENT' && `${pm} not on PATH`);
 
   test(`${pm} ${probe.stdout?.trim()}`, { skip }, async (t) => {
     const { project, env, read } = consumer();
@@ -191,7 +196,7 @@ for (const { pm, add, init, dev, uninstall } of PMS) {
 
 const cargo = !spawnSync('cargo', ['--version']).error;
 
-test('built tarballs install and run the real checker', { skip: !cargo && 'cargo not on PATH' }, async (t) => {
+test('built tarballs install and run the real checker', { skip: POSIX || (!cargo && 'cargo not on PATH') }, async (t) => {
   const out = mkdtempSync(join(root, 'dist-'));
   const script = fileURLToPath(new URL('../../scripts/build-packages.mjs', import.meta.url));
   const built = spawnSync('node', [script, '--out', out], { env: { ...process.env, npm_config_cache: join(root, 'npm-cache') }, encoding: 'utf8' });

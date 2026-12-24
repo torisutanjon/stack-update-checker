@@ -82,8 +82,16 @@ const BIN = join(ROOT, 'bin');
 mkdirSync(BIN);
 writeFileSync(join(BIN, CHECKER), FAKE_CHECKER, { mode: 0o755 });
 
-const BASE_PATH = [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter);
-const env = (extra = {}) => ({ PATH: BIN + delimiter + BASE_PATH, HOME: ROOT, FOO: 'bar', npm_lifecycle_event: 'dev', ...extra });
+const WIN = process.platform === 'win32';
+// why a test cannot run there
+const POSIX_SIGNALS = WIN && 'Windows has no POSIX signals';
+const SHEBANG = WIN && 'the fake checker is a shebang script; Windows needs an .exe';
+const SH = WIN && 'compares with a run under sh';
+const { SystemRoot, ComSpec, PATHEXT, TEMP, TMP } = process.env;
+// cmd.exe and node need these on Windows
+const SYSTEM = WIN ? { SystemRoot, ComSpec, PATHEXT, TEMP, TMP, USERPROFILE: ROOT } : {};
+const BASE_PATH = [dirname(process.execPath), ...(WIN ? [join(SystemRoot, 'System32')] : ['/usr/bin', '/bin'])].join(delimiter);
+const env = (extra = {}) => ({ ...SYSTEM, PATH: BIN + delimiter + BASE_PATH, HOME: ROOT, FOO: 'bar', npm_lifecycle_event: 'dev', ...extra });
 const json = (pkg, indent = 2) => JSON.stringify(pkg, null, indent) + '\n';
 const read = (dir, file) => readFileSync(join(dir, file), 'utf8');
 
@@ -242,21 +250,22 @@ test('5b a failed init leaves nothing behind', () => {
 test('6 arguments arrive as with a plain script run', () => {
   const dir = ready();
   const args = ['a b', '$HOME', "it's", '', '--port', '3'];
-  const base = spawnSync('sh', ['-c', 'node app.mjs "$@"', 'sh', ...args], { cwd: dir, env: env(), encoding: 'utf8' });
   const res = run(dir, args);
   assert.deepEqual(JSON.parse(res.stdout).argv, args);
+  if (WIN) return; // no sh to compare with
+  const base = spawnSync('sh', ['-c', 'node app.mjs "$@"', 'sh', ...args], { cwd: dir, env: env(), encoding: 'utf8' });
   assert.equal(res.stdout, base.stdout);
 });
 
 test('7 environment matches; stdout is only the app', () => {
   const dir = ready();
-  const res = run(dir, [], { APP_AWAIT_CHECKER: '1' });
+  const res = run(dir, [], { APP_AWAIT_CHECKER: WIN ? '' : '1' }); // no checker to wait for
   assert.equal(res.status, 0, res.stderr);
   assert.equal(res.stdout, JSON.stringify({ argv: [], cwd: dir, FOO: 'bar', event: 'dev', ttyIn: false }) + '\n');
-  assert.equal(res.stderr, 'checker-out\n');
+  assert.equal(res.stderr, WIN ? '' : 'checker-out\n');
 });
 
-test('8 exit code and signal match a plain shell run', () => {
+test('8 exit code and signal match a plain shell run', { skip: SH }, () => {
   for (const mode of ['exit:7', 'killself']) {
     const dir = ready();
     const base = spawnSync('sh', ['-c', 'node app.mjs'], { cwd: dir, env: env({ APP_MODE: mode }), encoding: 'utf8' });
@@ -267,7 +276,7 @@ test('8 exit code and signal match a plain shell run', () => {
 });
 
 for (const dev of ['node app.mjs', 'true && node app.mjs']) {
-  test(`9 SIGTERM to the launcher reaches the app and nothing remains: ${dev}`, async () => {
+  test(`9 SIGTERM to the launcher reaches the app and nothing remains: ${dev}`, { skip: POSIX_SIGNALS }, async () => {
     const { dir, app, checker, child, done } = await waiting(undefined, dev);
     child.kill('SIGTERM');
     await done;
@@ -276,7 +285,7 @@ for (const dev of ['node app.mjs', 'true && node app.mjs']) {
   });
 }
 
-test("9a launcher waits for the app's cleanup", async () => {
+test("9a launcher waits for the app's cleanup", { skip: POSIX_SIGNALS }, async () => {
   const dir = ready('true && node app.mjs');
   const { child, done } = start(dir, { APP_MODE: 'cleanup' });
   const app = await pidOf(dir, 'app.pid');
@@ -326,7 +335,7 @@ test('9c Ctrl+C from a terminal does not wait for a detached daemon', async (t) 
   process.kill(daemon, 'SIGKILL');
 });
 
-test('10 SIGINT to the process group leaves nothing', async () => {
+test('10 SIGINT to the process group leaves nothing', { skip: POSIX_SIGNALS }, async () => {
   const { dir, app, checker, child, done } = await waiting({ detached: true });
   process.kill(-child.pid, 'SIGINT');
   await done;
@@ -334,7 +343,7 @@ test('10 SIGINT to the process group leaves nothing', async () => {
   await gone(child.pid, app, checker);
 });
 
-test('11 an absent or failing checker changes nothing', () => {
+test('11 an absent or failing checker changes nothing', { skip: SHEBANG }, () => {
   const dir = ready();
   const extra = { APP_MODE: 'exit:3' };
   const bare = ready(undefined, ROOT);
@@ -346,7 +355,7 @@ test('11 an absent or failing checker changes nothing', () => {
   assert.equal(failing.stdout, absent.stdout.replace(bare, dir));
 });
 
-test('12 a slow checker is killed when the app exits', async () => {
+test('12 a slow checker is killed when the app exits', { skip: SHEBANG }, async () => {
   const dir = ready();
   const began = Date.now();
   const res = run(dir, [], { CHECKER_MODE: 'sleep', APP_AWAIT_CHECKER: '1' }, { stdio: 'ignore' });
@@ -355,7 +364,7 @@ test('12 a slow checker is killed when the app exits', async () => {
   await gone(await pidOf(dir, 'checker.pid'));
 });
 
-test('13 checker sees EOF when the launcher is SIGKILLed', async () => {
+test('13 checker sees EOF when the launcher is SIGKILLed', { skip: SHEBANG }, async () => {
   const { dir, app, checker, child, done } = await waiting();
   child.kill('SIGKILL');
   await done;
@@ -366,9 +375,9 @@ test('13 checker sees EOF when the launcher is SIGKILLed', async () => {
 
 test('14 piped stdin reaches the app, not the checker', () => {
   const dir = ready();
-  const res = run(dir, [], { APP_AWAIT_CHECKER: '1', APP_DELAY: '200' }, { input: 'hello\n' });
+  const res = run(dir, [], { APP_AWAIT_CHECKER: WIN ? '' : '1', APP_DELAY: '200' }, { input: 'hello\n' });
   assert.ok(res.stdout.endsWith('}\nhello\n'), res.stdout);
-  assert.equal(read(dir, 'checker.bytes'), '0');
+  if (!WIN) assert.equal(read(dir, 'checker.bytes'), '0');
 });
 
 test('15 the app keeps a TTY', (t) => {
@@ -378,7 +387,7 @@ test('15 the app keeps a TTY', (t) => {
   assert.match(res.stdout, /"ttyIn":true/);
 });
 
-test('16 CI does not spawn the checker', () => {
+test('16 CI does not spawn the checker', { skip: SHEBANG }, () => {
   const dir = ready();
   assert.equal(run(dir, [], { CI: '1', APP_DELAY: '500' }).status, 0);
   assert.equal(existsSync(join(dir, 'checker.pid')), false);
@@ -429,7 +438,7 @@ test('20 init refuses an edited wrapper and writes nothing', () => {
   assert.equal(read(dir, VENDORED), 'old');
 });
 
-test('21 EPERM while signalling a descendant is ignored', async () => {
+test('21 EPERM while signalling a descendant is ignored', { skip: POSIX_SIGNALS }, async () => {
   const dir = ready('node app.mjs; true'); // the shell stays, so the app is a descendant
   writeFileSync(
     join(dir, 'eperm.cjs'),
@@ -449,7 +458,7 @@ process.kill = (pid, signal) => {
   await gone(app);
 });
 
-test('21a a descendant that ignores the signal is waited for only so long', async () => {
+test('21a a descendant that ignores the signal is waited for only so long', { skip: POSIX_SIGNALS }, async () => {
   const dir = ready('node app.mjs; true');
   writeFileSync(join(dir, 'quick.mjs'), `import { run } from './${VENDORED}';\nrun(process.cwd(), 'dev', [], 300);\n`);
   const child = spawn(process.execPath, ['quick.mjs'], { cwd: dir, env: env({ APP_MODE: 'stubborn' }), stdio: 'ignore' });
@@ -516,7 +525,7 @@ test('25 disable stops the checker, enable restores the bytes', () => {
   assert.equal(setEnabled({ [KEY]: { enabled: false } }, false).changed, false);
 });
 
-test('26 production does not spawn the checker', () => {
+test('26 production does not spawn the checker', { skip: SHEBANG }, () => {
   const dir = ready();
   assert.equal(run(dir, [], { NODE_ENV: 'production', APP_DELAY: '500' }).status, 0);
   assert.equal(existsSync(join(dir, 'checker.pid')), false);
@@ -524,7 +533,7 @@ test('26 production does not spawn the checker', () => {
 
 const failed = (dir) => doctor(dir).filter((line) => !line.ok).map((line) => line.text);
 
-test('27 doctor passes a healthy project and the command reports it', () => {
+test('27 doctor passes a healthy project and the command reports it', { skip: SHEBANG }, () => {
   const dir = ready();
   assert.deepEqual(failed(dir), []);
   assert.equal(doctor(dir).length, 6);
@@ -555,7 +564,7 @@ test('28 doctor names what is wrong', () => {
   assert.match(failed(broken)[0], /package\.json/);
 });
 
-test('29 manual commands reach the checker and keep its exit status', () => {
+test('29 manual commands reach the checker and keep its exit status', { skip: SHEBANG }, () => {
   const dir = project();
   for (const argv of [['check'], ['check', '--force'], ['status'], ['security'], ['sources'], ['cache', 'clear']]) {
     const res = cli(dir, argv);
@@ -577,9 +586,9 @@ test('30 a manual command without the checker says so', () => {
 
 test('31 run -- wraps a command without init', () => {
   const dir = project();
-  const res = cli(dir, ['run', '--', 'node', 'app.mjs', 'a b', "it's", '$FOO', ';x'], { env: env({ APP_MODE: 'exit:3' }) });
+  const res = cli(dir, ['run', '--', 'node', 'app.mjs', 'a b', "it's", '$FOO', ';x'], { env: env({ APP_MODE: 'exit:3', APP_AWAIT_CHECKER: WIN ? '' : '1' }) });
   assert.equal(res.status, 3, res.stderr);
   assert.deepEqual(JSON.parse(res.stdout).argv, ['a b', "it's", '$FOO', ';x']);
-  assert.match(res.stderr, /checker-out/);
+  if (!WIN) assert.match(res.stderr, /checker-out/);
   assert.equal(cli(dir, ['run', '--']).status, 2);
 });

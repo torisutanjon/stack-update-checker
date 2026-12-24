@@ -38,14 +38,16 @@ STACK_CHECK_FUZZ_ITERS=1000000 cargo test --locked --release --lib fuzz
 
 ## Windows
 
-2026-12-24: `packages/npm` and `scripts` copied to a Windows temp folder, `node.exe --test`
-(Node v24.21.0, no npm, cargo, yarn or bun on `PATH`): 57 tests, 31 pass, 20 fail, 6 skipped.
+CI runs the whole node suite on `windows-latest`. 2026-12-24, on a local Windows with Node
+v24.21.0 and no npm, cargo, yarn or bun on `PATH`: 58 tests, 37 pass, 0 fail, 21 skipped.
 
-- `launcher.win.test.mjs` and both `scripts` test files pass.
-- `launcher.pm.test.mjs`: its `before` hook fails spawning `npm` (`npm.cmd` on Windows) for
-  `npm pack`, and all its tests are skipped.
-- `launcher.test.mjs`: 20 tests fail. Its environment holds only POSIX variables
-  (`spawn cmd.exe ENOENT`) and its fake checker is a shebang script, not an `.exe`.
+What is not tested there, and why:
 
-These are limits of the test harness, so CI keeps Windows to `launcher.win.test.mjs`. It also
-means the launcher's signal, checker and `doctor` behaviour is untested on Windows.
+- signal forwarding and the bounded shutdown wait: Windows has no POSIX signals;
+- the checker being started, stopped and reported on by `run`, `doctor` and the manual commands:
+  the fake checker is a shebang script and Windows needs an `.exe`;
+- `launcher.pm.test.mjs`: its `dev` script is sh syntax, its checker a shebang script and its
+  signal tests kill process groups.
+
+A one-off run with a copy of `node.exe` as the checker showed the app's exit status kept, manual
+arguments and exit status passed through, and `doctor` finding and running the binary.
