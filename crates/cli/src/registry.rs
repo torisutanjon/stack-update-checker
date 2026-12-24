@@ -18,6 +18,8 @@ pub enum FetchError {
     RateLimited,
     Unavailable,
     Invalid,
+    /// Only the caller produces it, when `Client::new` gives None.
+    Proxied,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

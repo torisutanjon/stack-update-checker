@@ -1,5 +1,9 @@
-use std::io::{Write, stderr, stdout};
+use stack_check_scan::registry::{Client, FetchError};
+use stack_check_scan::scan;
+use std::cell::LazyCell;
+use std::io::{IsTerminal, Write, stderr, stdout};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: stack-check-scan [--help | --version]";
 
@@ -8,7 +12,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = args.iter().map(|a| a.to_str()).collect();
     // write errors are ignored: println! would panic on a closed pipe
     let _ = match args[..] {
-        [] => writeln!(stderr(), "[stack-check] scanning is not implemented yet"),
+        [] => stderr().write_all(scan_here().as_bytes()),
         [Some("--version")] => writeln!(
             stdout(),
             "{} {}",
@@ -22,4 +26,28 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::SUCCESS
+}
+
+/// The block to print for the current directory.
+fn scan_here() -> String {
+    let Ok(dir) = std::env::current_dir() else {
+        return "[stack-check] The current directory is not available; nothing was checked.\n"
+            .to_owned();
+    };
+    let env: Vec<_> = std::env::vars_os().collect();
+    // built on the first fetch only: a cached run needs no TLS setup
+    let client = LazyCell::new(|| Client::new(std::env::vars_os()));
+    let color = !cfg!(windows)
+        && stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+    };
+    scan::run(&dir, &env, color, now, |name| match &*client {
+        Some(client) => client.packument(name),
+        None => Err(FetchError::Proxied),
+    })
 }
