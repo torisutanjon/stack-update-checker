@@ -44,7 +44,9 @@ First match wins.
 | 5 | Unscoped; resolved and configured on npmjs | public |
 | 6 | Scoped; same conditions | npm-only: ask npm only. 200 without auth: public. 401/403/404: private |
 
-- Effective registry: CLI/env `npm_config_*`, then project, user, global `.npmrc`. An unreadable layer gives unknown.
+- Effective registry: CLI/env `npm_config_*`, then project, user, global `.npmrc`, then npm's builtin `npmrc`. An unreadable layer gives unknown.
+- If `scope` is set, npm uses that scope's registry for unscoped names: treat as unknown.
+- Config paths come from the variables npm sets for scripts. Outside `npm run` or `npm exec` everything is unknown.
 - Keep only `registry` and `@scope:registry` keys. Discard other lines at parse time; never log them.
 - Aliases use the real name.
 - Only **public** goes to every provider. Private and unknown are skipped and counted; no names are sent.
