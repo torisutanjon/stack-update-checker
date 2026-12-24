@@ -12,7 +12,7 @@ use std::ffi::OsString;
 const SHOWN: usize = 20; // findings below HIGH without advisories
 const PLACES: usize = 3; // per finding
 const PACKAGE: usize = 32; // widest package column
-const ISSUES: usize = 20; // narrowest issues column: a narrower terminal gets a wider table
+const ISSUES: usize = 20; // narrowest wrapped issues column: a narrower terminal gets a wider table
 const HEADINGS: [&str; 5] = ["package", "severity", "current", "latest", "issues"];
 
 // SGR parameters: the only escape codes printed
@@ -253,13 +253,12 @@ fn advisory(advice: &Advice) -> Option<Issue> {
     Some(issue)
 }
 
-/// The table width: COLUMNS when it is sensible, else 100.
-pub fn width(env: &[(OsString, OsString)]) -> usize {
+/// The widest table wanted: COLUMNS when it is sensible, else no limit.
+pub fn width(env: &[(OsString, OsString)]) -> Option<usize> {
     env.iter()
         .find(|(key, _)| key == "COLUMNS")
         .and_then(|(_, value)| value.to_str()?.parse().ok())
-        .filter(|width| (60..=200).contains(width))
-        .unwrap_or(100)
+        .filter(|width| *width >= 60)
 }
 
 fn chars(text: &str) -> usize {
@@ -323,8 +322,18 @@ fn banner(findings: &[Finding], color: bool, width: usize) -> Vec<String> {
     lines
 }
 
-fn table(findings: &[&Finding], color: bool, links: bool, width: usize) -> Vec<String> {
+fn table(findings: &[&Finding], color: bool, links: bool, width: Option<usize>) -> Vec<String> {
     let mut widths = HEADINGS.map(chars);
+    let mut unbreakable = ISSUES;
+    let issues: Vec<Vec<Issue>> = findings.iter().map(|f| f.issues(links)).collect();
+    for issue in issues.iter().flatten() {
+        let words = issue.iter().map(|(word, _)| chars(word));
+        widths[4] = widths[4].max(words.clone().sum::<usize>() + issue.len() - 1);
+        // a word after the marker may start a line, behind the hanging indent
+        unbreakable = words
+            .skip(1)
+            .fold(unbreakable, |max, word| max.max(word + 2));
+    }
     for finding in findings {
         widths[0] = widths[0].max(chars(finding.name.as_str())).min(PACKAGE);
         widths[2] = widths[2].max(chars(&finding.installed.to_string()));
@@ -334,7 +343,9 @@ fn table(findings: &[&Finding], color: bool, links: bool, width: usize) -> Vec<S
     }
     // each column has a space on both sides and a border, and the table one border more
     let used = widths[..4].iter().sum::<usize>() + 3 * widths.len() + 1;
-    widths[4] = width.saturating_sub(used).max(ISSUES);
+    if let Some(width) = width {
+        widths[4] = widths[4].min(width.saturating_sub(used).max(unbreakable));
+    }
 
     let rule = |left: &str, fill: &str, middle: &str, right: &str| {
         let cells = widths.map(|width| fill.repeat(width + 2));
@@ -355,7 +366,7 @@ fn table(findings: &[&Finding], color: bool, links: bool, width: usize) -> Vec<S
         row(std::array::from_fn(|column| Some(&headings[column]))),
     ];
     let mut group = None;
-    for finding in findings {
+    for (finding, issues) in findings.iter().zip(&issues) {
         lines.push(match group.replace(finding.urgency) {
             None => rule("┝", "━", "┿", "┥"),
             Some(urgency) if urgency != finding.urgency => rule("╞", "═", "╪", "╡"),
@@ -371,8 +382,7 @@ fn table(findings: &[&Finding], color: bool, links: bool, width: usize) -> Vec<S
             vec![line(word, style, color)],
             vec![line(&finding.installed.to_string(), "", color)],
             vec![latest.map_or_else(|| line("-", "", color), |v| line(&v, GREEN, color))],
-            finding
-                .issues(links)
+            issues
                 .iter()
                 .flat_map(|issue| wrap(issue, widths[4], color))
                 .collect(),
@@ -418,7 +428,7 @@ impl Report {
         self.findings.dedup();
     }
 
-    pub fn render(&mut self, color: bool, width: usize) -> String {
+    pub fn render(&mut self, color: bool, width: Option<usize>) -> String {
         self.tidy();
         let header = if self.checked == 0 && self.advised == 0 && !self.gaps.is_empty() {
             "Nothing was checked.".to_owned()
@@ -567,38 +577,39 @@ mod tests {
         }
     }
 
-    /// A table line for the widths of short names and versions at 100 columns.
-    fn row(cells: [&str; 5]) -> String {
+    /// A table line for the widths of short names and versions.
+    fn row(wide: usize, cells: [&str; 5]) -> String {
         let [name, severity, current, latest, issues] = cells;
-        format!("│ {name:7} │ {severity:8} │ {current:7} │ {latest:6} │ {issues:56} │\n")
+        format!("│ {name:7} │ {severity:8} │ {current:7} │ {latest:6} │ {issues:wide$} │\n")
     }
 
-    fn rule(left: &str, middle: &str, right: &str) -> String {
-        let cells = [9, 10, 9, 8, 58].map(|n| "─".repeat(n));
+    fn rule(wide: usize, left: &str, middle: &str, right: &str) -> String {
+        let cells = [9, 10, 9, 8, wide + 2].map(|n| "─".repeat(n));
         format!("{left}{}{right}\n", cells.join(middle))
     }
 
-    fn top() -> String {
+    fn top(wide: usize) -> String {
         let headings = ["package", "severity", "current", "latest", "issues"];
-        rule("┌", "┬", "┐") + &row(headings)
+        rule(wide, "┌", "┬", "┐") + &row(wide, headings)
     }
 
-    fn heavy(left: &str, fill: &str, middle: &str, right: &str) -> String {
-        let cells = [9, 10, 9, 8, 58].map(|n| fill.repeat(n));
+    fn heavy(wide: usize, left: &str, fill: &str, middle: &str, right: &str) -> String {
+        let cells = [9, 10, 9, 8, wide + 2].map(|n| fill.repeat(n));
         format!("{left}{}{right}\n", cells.join(middle))
     }
 
-    fn banner(counts: &str, total: &str) -> String {
-        let line = "─".repeat(98);
+    fn banner(wide: usize, counts: &str, total: &str) -> String {
+        let line = "─".repeat(wide + 42);
+        let inner = wide + 40;
         let mut text = format!("╭{line}╮\n");
         for content in ["stack-check", counts, total] {
-            text += &format!("│ {content:96} │\n");
+            text += &format!("│ {content:inner$} │\n");
         }
         text + &format!("╰{line}╯\n")
     }
 
     fn render(report: &mut Report) -> String {
-        report.render(false, 100)
+        report.render(false, None)
     }
 
     #[test]
@@ -619,18 +630,18 @@ mod tests {
             ),
         ]);
         report.checked = 4;
-        let split = rule("├", "┼", "┤");
+        let split = rule(17, "├", "┼", "┤");
         let table = [
-            top(),
-            heavy("┝", "━", "┿", "┥"),
-            row(["a", "● MID", "1.0.0", "2.0.0", "• in range: 1.4.0"]),
-            row(["", "", "", "", "• major release"]),
-            row(["", "", "", "", "• deprecated"]),
+            top(17),
+            heavy(17, "┝", "━", "┿", "┥"),
+            row(17, ["a", "● MID", "1.0.0", "2.0.0", "• in range: 1.4.0"]),
+            row(17, ["", "", "", "", "• major release"]),
+            row(17, ["", "", "", "", "• deprecated"]),
             split.clone(),
-            row(["b", "● MID", "1.0.0", "1.1.0", "• minor release"]),
-            heavy("╞", "═", "╪", "╡"),
-            row(["c", "● LOW", "1.0.0", "1.0.1", "• patch release"]),
-            rule("└", "┴", "┘"),
+            row(17, ["b", "● MID", "1.0.0", "1.1.0", "• minor release"]),
+            heavy(17, "╞", "═", "╪", "╡"),
+            row(17, ["c", "● LOW", "1.0.0", "1.0.1", "• patch release"]),
+            rule(17, "└", "┴", "┘"),
         ]
         .concat();
         assert_eq!(
@@ -640,7 +651,7 @@ mod tests {
                  4 package versions checked on the npm registry | 0 package versions checked for known advisories\n\
                  Packages: https://www.npmjs.com/package/<name>\n\
                  Next check: 6h | No dependencies modified\n",
-                banner("● 2 MID   ● 1 LOW", "3 actionable findings")
+                banner(17, "● 2 MID   ● 1 LOW", "3 actionable findings")
             )
         );
     }
@@ -681,8 +692,8 @@ mod tests {
 
     #[test]
     fn colours_and_markers() {
-        let coloured = colourful().render(true, 100);
-        let plain = colourful().render(false, 100);
+        let coloured = colourful().render(true, None);
+        let plain = colourful().render(false, None);
         assert!(!plain.contains('\x1b'), "{plain:?}");
         assert_eq!(visible(&coloured), plain);
         for (code, text) in [
@@ -723,7 +734,7 @@ mod tests {
 
     #[test]
     fn every_box_line_has_the_same_visible_width() {
-        for width in [60, 100, 200] {
+        for width in [None, Some(60), Some(100), Some(200)] {
             for color in [false, true] {
                 let block = visible(&colourful().render(color, width));
                 let lengths: BTreeSet<_> = block
@@ -733,6 +744,48 @@ mod tests {
                     .collect();
                 assert_eq!(lengths.len(), 1, "{block}"); // 60 columns get a wider table
             }
+        }
+    }
+
+    /// The widths of the box lines; each must end in a border.
+    fn box_widths(block: &str) -> BTreeSet<usize> {
+        visible(block)
+            .lines()
+            .filter(|line| line.starts_with(['╭', '╰', '┌', '│', '┝', '╞', '├', '└']))
+            .inspect(|line| assert!(line.ends_with(['╮', '╯', '┐', '│', '┥', '╡', '┤', '┘'])))
+            .map(chars)
+            .collect()
+    }
+
+    #[test]
+    fn long_urls_stay_inside_the_borders() {
+        let url = format!("https://a.test/releases/tag/{}", "v".repeat(120));
+        let mut found = patch("a");
+        found.notes = Some((url.clone(), Some("2025-06-03".to_owned())));
+        let mut report = report(vec![found]);
+        for color in [false, true] {
+            let block = report.render(color, None);
+            assert!(visible(&block).contains(&format!("• released 2025-06-03 {url} │")));
+            assert_eq!(box_widths(&block).len(), 1, "{block}");
+            // wrapped, but never narrower than the URL and its indent
+            let block = report.render(color, Some(80));
+            assert!(visible(&block).contains(&format!("│   {url} │")), "{block}");
+            assert_eq!(box_widths(&block), BTreeSet::from([url.len() + 46]));
+        }
+    }
+
+    #[test]
+    fn columns_wrap_the_issues_text() {
+        let places = ["node_modules/a", "node_modules/b", "node_modules/c"];
+        let found = security(Vec::new(), Fix::None, &places, false);
+        let mut report = report(vec![advised("a", found)]);
+        for color in [false, true] {
+            let block = report.render(color, Some(80));
+            assert_eq!(box_widths(&block), BTreeSet::from([80]), "{block}");
+            assert!(
+                visible(&block).contains("│   node_modules/b, node_modules/c "),
+                "{block}"
+            );
         }
     }
 
@@ -791,7 +844,7 @@ mod tests {
         let finding = finding("a", None, None, true);
         assert_eq!(finding.urgency, Urgency::Mid);
         let block = render(&mut report(vec![finding]));
-        let expected = row(["a", "● MID", "1.0.0", "-", "• deprecated"]);
+        let expected = row(12, ["a", "● MID", "1.0.0", "-", "• deprecated"]);
         assert!(block.contains(&expected), "{block}");
     }
 
@@ -802,12 +855,12 @@ mod tests {
         found.notes = Some((url.to_owned(), Some("2025-06-03".to_owned())));
         found.notice = Some("https://a.test/eol".to_owned());
         let mut report = report(vec![found]);
-        let block = report.render(false, 60);
-        assert!(block.contains("• end of life "), "{block}");
-        assert!(block.contains("  notice: "), "{block}");
+        let block = report.render(false, Some(60));
+        assert!(block.contains("• end of life notice: "), "{block}");
+        assert!(block.contains("• released 2025-06-03 "), "{block}");
         assert!(block.contains(&format!("   {url} │\n")), "{block}");
         report.links = false;
-        let block = report.render(false, 100);
+        let block = report.render(false, None);
         assert!(block.contains("• released 2025-06-03 "), "{block}");
         assert!(
             !block.contains(url) && !block.contains("npmjs.com"),
@@ -820,7 +873,7 @@ mod tests {
     fn long_names_wrap_and_narrow_widths_do_not_panic() {
         let name = "a".repeat(40);
         let mut report = report(vec![patch(&name)]);
-        for width in [0, 60, 200] {
+        for width in [None, Some(0), Some(60), Some(200)] {
             let block = report.render(false, width);
             assert!(
                 block.contains(&format!("│ {} │", "a".repeat(32))),
@@ -832,26 +885,25 @@ mod tests {
             );
         }
         let lengths: BTreeSet<_> = report
-            .render(false, 90)
+            .render(false, Some(60))
             .lines()
             .filter(|line| line.starts_with(['┌', '│', '┝', '├', '└']))
             .map(|line| line.chars().count())
             .collect();
-        assert_eq!(lengths, BTreeSet::from([90]));
+        assert_eq!(lengths, BTreeSet::from([84])); // short text: no padding out to COLUMNS
     }
 
     #[test]
     fn width_from_columns() {
         for (columns, expected) in [
-            ("60", 60),
-            ("200", 200),
-            ("59", 100),
-            ("201", 100),
-            ("wide", 100),
+            ("60", Some(60)),
+            ("201", Some(201)),
+            ("59", None),
+            ("wide", None),
         ] {
             assert_eq!(width(&[("COLUMNS".into(), columns.into())]), expected);
         }
-        assert_eq!(width(&[]), 100);
+        assert_eq!(width(&[]), None);
     }
 
     #[test]
@@ -968,26 +1020,30 @@ mod tests {
         ]);
         report.checked = 1;
         report.advised = 3;
-        let split = rule("├", "┼", "┤");
-        let issue = |text| row(["", "", "", "", text]);
+        let places = "• installed at: node_modules/a, node_modules/b, node_modules/c (+2 more)";
+        let wide = chars(places);
+        let split = rule(wide, "├", "┼", "┤");
+        let issue = |text| row(wide, ["", "", "", "", text]);
         let table = [
-            top(),
-            heavy("┝", "━", "┿", "┥"),
-            row([
-                "a",
-                "● HIGH",
-                "1.0.0",
-                "-",
-                "✖ MALICIOUS MAL-1 : remove this version",
-            ]),
+            top(wide),
+            heavy(wide, "┝", "━", "┿", "┥"),
+            row(
+                wide,
+                [
+                    "a",
+                    "● HIGH",
+                    "1.0.0",
+                    "-",
+                    "✖ MALICIOUS MAL-1 : remove this version",
+                ],
+            ),
             issue("▲ GHSA-x high 8.1 exploited (KEV)"),
             issue("· OSV-z severity unknown unconfirmed"),
             issue("✔ fix: 2.0.0 (breaking, may have other advisories)"),
-            issue("• installed at: node_modules/a, node_modules/b,"),
-            issue("  node_modules/c (+2 more)"),
+            issue(places),
             issue("• dev only"),
             split.clone(),
-            row(["c", "● HIGH", "1.0.0", "1.0.1", "▲ GHSA-0 high"]),
+            row(wide, ["c", "● HIGH", "1.0.0", "1.0.1", "▲ GHSA-0 high"]),
             issue("▲ GHSA-1 high"),
             issue("▲ GHSA-2 high"),
             issue("▲ GHSA-3 high"),
@@ -996,11 +1052,14 @@ mod tests {
             issue("▲ GHSA-6 high"),
             issue("✖ no patched version"),
             issue("• patch release"),
-            heavy("╞", "═", "╪", "╡"),
-            row(["b", "● MID", "1.0.0", "-", "▲ GHSA-z high unconfirmed"]),
+            heavy(wide, "╞", "═", "╪", "╡"),
+            row(
+                wide,
+                ["b", "● MID", "1.0.0", "-", "▲ GHSA-z high unconfirmed"],
+            ),
             issue("· patch unknown"),
             issue("• installed at: node_modules/b"),
-            rule("└", "┴", "┘"),
+            rule(wide, "└", "┴", "┘"),
         ]
         .concat();
         assert_eq!(
@@ -1013,7 +1072,7 @@ mod tests {
                  Advisory data: OSV and GitHub Advisory Database (CC-BY 4.0)\n\
                  Packages: https://www.npmjs.com/package/<name>\n\
                  Next check: 6h | No dependencies modified\n",
-                banner("● 2 HIGH   ● 1 MID", "3 actionable findings")
+                banner(wide, "● 2 HIGH   ● 1 MID", "3 actionable findings")
             )
         );
     }
