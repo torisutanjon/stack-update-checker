@@ -513,7 +513,7 @@ fn limited(status: u16, headers: &HeaderMap) -> Option<u64> {
 }
 
 /// A Location against the URL that sent it. `../` is not folded.
-fn join(base: &Uri, location: &str) -> Option<Uri> {
+pub(crate) fn join(base: &Uri, location: &str) -> Option<Uri> {
     let scheme = base.scheme_str()?;
     let authority = base.authority()?;
     let start = location.split(['/', '?', '#']).next().unwrap_or_default();

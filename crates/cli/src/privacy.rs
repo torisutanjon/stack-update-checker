@@ -23,6 +23,12 @@ impl NpmName {
     }
 }
 
+impl AsRef<str> for NpmName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Privacy {
     Npm(NpmName),

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "packages": {
+    "react": {"repo": "https://github.com/react/react", "mono": true, "feed": "https://react.dev/rss.xml"},
+    "react-dom": {"repo": "https://github.com/react/react", "mono": true, "feed": "https://react.dev/rss.xml"},
+    "next": {"repo": "https://github.com/vercel/next.js", "feed": "https://nextjs.org/feed.xml"},
+    "vue": {"repo": "https://github.com/vuejs/core", "feed": "https://blog.vuejs.org/feed.rss"},
+    "nuxt": {"repo": "https://github.com/nuxt/nuxt", "mono": true, "feed": "https://nuxt.com/blog/rss.xml"},
+    "svelte": {"repo": "https://github.com/sveltejs/svelte", "mono": true, "feed": "https://svelte.dev/blog/rss.xml"},
+    "vite": {"repo": "https://github.com/vitejs/vite", "mono": true, "feed": "https://vite.dev/blog.rss"},
+    "typescript": {"repo": "https://github.com/microsoft/TypeScript", "feed": "https://devblogs.microsoft.com/typescript/feed/"},
+    "express": {"repo": "https://github.com/expressjs/express", "feed": "https://expressjs.com/feed.xml"},
+    "tailwindcss": {"repo": "https://github.com/tailwindlabs/tailwindcss", "mono": true, "feed": "https://tailwindcss.com/feeds/feed.xml"},
+    "@angular/core": {"repo": "https://github.com/angular/angular", "mono": true},
+    "@nestjs/core": {"repo": "https://github.com/nestjs/nest", "mono": true},
+    "fastify": {"repo": "https://github.com/fastify/fastify"},
+    "prisma": {"repo": "https://github.com/prisma/prisma-cli", "mono": true},
+    "drizzle-orm": {"repo": "https://github.com/drizzle-team/drizzle-orm"},
+    "@supabase/supabase-js": {"repo": "https://github.com/supabase/supabase-js", "mono": true}
+  }
+}

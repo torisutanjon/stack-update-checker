@@ -7,4 +7,5 @@ pub mod registry;
 pub mod report;
 pub mod robots;
 pub mod scan;
+pub mod sources;
 pub mod version;
