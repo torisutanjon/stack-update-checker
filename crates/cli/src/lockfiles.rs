@@ -250,7 +250,12 @@ fn classic_entry<'a>(
 ) -> Result<(), Gap> {
     let names: Vec<&str> = entry.header.split(", ").map(unquote).collect();
     let Some((key, _)) = names.first().and_then(|first| split(first)) else {
-        return Ok(());
+        // the initial entry, before the first header
+        return if entry.header.is_empty() {
+            Ok(())
+        } else {
+            Err(INVALID)
+        };
     };
     let mut real = None;
     let (mut local, mut disagree) = (false, false);
@@ -357,7 +362,7 @@ fn berry_entry<'a>(
     }
     let first = entry.header.split(", ").next().unwrap_or_default();
     let Some((key, _)) = split(first) else {
-        return Ok(());
+        return Err(INVALID);
     };
     let resolution = entry.resolution.and_then(split);
     let (name, version, origin) = match resolution {
@@ -511,7 +516,7 @@ fn pnpm_package(
     index: &mut HashMap<String, usize>,
 ) -> Result<(), Gap> {
     let Some((name, version)) = split(key) else {
-        return Ok(());
+        return Err(INVALID);
     };
     let fields: Option<BTreeMap<&str, &str>> = resolution
         .strip_prefix('{')
@@ -543,6 +548,39 @@ fn pnpm_package(
     let at = builder.dep(name, name, Some(version), key, origin)?;
     index.insert(key.to_owned(), at);
     Ok(())
+}
+
+/// Whether the lockfile lists a workspace at `path`. Yarn 1 lists none, so any counts.
+pub(crate) fn names_member(file: &str, bytes: &[u8], path: &str) -> bool {
+    if file == "bun.lock" {
+        return serde_json::from_slice::<BunLock>(&strip_commas(bytes))
+            .is_ok_and(|lock| lock.workspaces.contains_key(path));
+    }
+    if matches!(file, "package-lock.json" | "npm-shrinkwrap.json") {
+        return serde_json::from_slice::<Value>(bytes)
+            .is_ok_and(|lock| lock.get("packages").and_then(|all| all.get(path)).is_some());
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if file == "pnpm-lock.yaml" {
+        let mut section = "";
+        return lines(text).any(|line| {
+            if line.indent == 0 {
+                section = line.key;
+            }
+            section == "importers" && line.indent == 2 && line.key == path
+        });
+    }
+    if text.lines().any(|line| line.trim_end() == "__metadata:") {
+        return lines(text).any(|line| {
+            line.key == "resolution"
+                && split(line.value)
+                    .is_some_and(|(_, rest)| rest.strip_prefix("workspace:") == Some(path))
+        });
+    }
+    text.lines()
+        .any(|line| line.trim_end() == "# yarn lockfile v1")
 }
 
 /// Bun writes JSON with trailing commas.
@@ -588,7 +626,7 @@ pub(crate) fn bun(bytes: &[u8]) -> Result<Locked, Gap> {
     let mut index = HashMap::new();
     for (key, entry) in &lock.packages {
         let Some((name, version)) = entry.first().and_then(Value::as_str).and_then(split) else {
-            continue;
+            return Err(INVALID);
         };
         if version.starts_with("workspace:") {
             continue;
@@ -959,5 +997,22 @@ mod tests {
         let cut = yarn(b"# yarn lockfile v1\n\na@^1.0.0:\n  vers", &declared).unwrap();
         assert_eq!(cut.deps[0].version, None);
         assert_eq!(cut.deps[0].origin, Origin::Unproven);
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_split_is_invalid() {
+        let none = Declared::new();
+        let invalid = Gap::LockfileUnusable(ReadError::Invalid);
+        for found in [
+            yarn(b"# yarn lockfile v1\n\nbroken:\n  version \"1\"\n", &none),
+            yarn(
+                b"__metadata:\n  version: 8\n\n\"broken\":\n  version: 1\n",
+                &none,
+            ),
+            pnpm(b"lockfileVersion: '9.0'\n\npackages:\n\n  broken:\n    resolution: {}\n"),
+            bun(br#"{"lockfileVersion":1,"packages":{"a":["broken"]}}"#),
+        ] {
+            assert_eq!(found.unwrap_err(), invalid);
+        }
     }
 }

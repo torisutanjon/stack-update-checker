@@ -79,7 +79,7 @@ pub struct Inventory {
 }
 
 // also used for packages[""]
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Manifest {
     dependencies: Option<BTreeMap<String, String>>,
@@ -150,7 +150,7 @@ pub fn root(dir: &Path) -> PathBuf {
     };
     if !locked(dir) && !repository(dir) {
         for above in dir.ancestors().skip(1) {
-            if locked(above) && workspaces(above) {
+            if locked(above) && workspaces(above) && member(above, dir) {
                 return above.to_owned();
             }
             if repository(above) {
@@ -159,6 +159,31 @@ pub fn root(dir: &Path) -> PathBuf {
         }
     }
     dir.to_owned()
+}
+
+/// Whether the workspace at `above` has `dir`, or the package it is in, as a member.
+fn member(above: &Path, dir: &Path) -> bool {
+    let package = dir
+        .ancestors()
+        .take_while(|folder| folder.starts_with(above))
+        .find(|folder| present(folder, "package.json"));
+    let Some(path) = package.and_then(|folder| folder.strip_prefix(above).ok()) else {
+        return false;
+    };
+    if path.as_os_str().is_empty() {
+        return true;
+    }
+    let parts: Option<Vec<_>> = path.iter().map(|part| part.to_str()).collect();
+    // pnpm may keep no package.json at the root
+    let manifest = read(&above.join("package.json"))
+        .and_then(|bytes| parse::<Manifest>(&bytes))
+        .unwrap_or_default();
+    parts
+        .zip(lockfile(above, &manifest))
+        .is_some_and(|(parts, file)| {
+            read(&above.join(file))
+                .is_ok_and(|bytes| lockfiles::names_member(file, &bytes, &parts.join("/")))
+        })
 }
 
 /// An unreadable file counts: it must not be skipped for another one.
@@ -339,7 +364,8 @@ fn mark(
             dep.kind = kind;
             dep.alias = alias(&dep.name);
             dep.declared = range;
-            if registry.is_none() {
+            // a catalog: range is the workspace's, the lockfile still says where from
+            if registry.is_none() && !spec.starts_with("catalog:") {
                 dep.origin = Origin::Elsewhere;
             }
         } else if dep.declared == range {
@@ -359,7 +385,7 @@ fn mark(
                 location: None,
                 origin: dep.origin,
             };
-            if registry.is_none() {
+            if registry.is_none() && !spec.starts_with("catalog:") {
                 again.origin = Origin::Elsewhere;
             }
             charge(

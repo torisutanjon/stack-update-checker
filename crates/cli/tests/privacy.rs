@@ -317,3 +317,50 @@ fn configured_is_unknown_even_with_npm_config() {
     let configured = registries.classify(&dep("a", Origin::Configured));
     assert_eq!(configured, Privacy::Unknown);
 }
+
+#[test]
+fn fetched_reads_config_above_and_outside_the_project() {
+    let line = "registry=https://npm.corp.example/\n";
+    for file in [".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml"] {
+        let test_name = format!("above_{file}");
+        let dir = project(&test_name, &[(file, line), ("a/b/package.json", "{}")]);
+        let registries = Registries::load(&dir.join("a/b"), []);
+        assert_eq!(fetched(&registries), Privacy::Unknown, "{file}");
+    }
+    for (key, value, file) in [
+        ("npm_config_userconfig", "etc/user", "etc/user"),
+        ("NPM_CONFIG_GLOBALCONFIG", "etc/global", "etc/global"),
+        ("XDG_CONFIG_HOME", "xdg", "xdg/.bunfig.toml"),
+    ] {
+        let dir = project(&format!("outside_{key}"), &[(file, line), ("p/x", "")]);
+        let registries = Registries::load(&dir.join("p"), [var(key, dir.join(value))]);
+        assert_eq!(fetched(&registries), Privacy::Unknown, "{key}");
+    }
+}
+
+#[test]
+fn every_host_on_a_line_must_be_public() {
+    for (index, line) in [
+        "registries=[\"https://registry.npmjs.org\", \"https://npm.corp.example\"]\n",
+        "registry=https://registry.npmjs.org:x@npm.corp.example/\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = project(&format!("two_hosts_{index}"), &[(".npmrc", line)]);
+        let registries = Registries::load(&dir, []);
+        assert_eq!(fetched(&registries), Privacy::Unknown, "{line}");
+    }
+}
+
+#[test]
+fn only_package_manager_variables_count() {
+    let dir = project("env_prefix", &[]);
+    let corp = "https://docker.corp.example/";
+    let registries = Registries::load(&dir, [var("DOCKER_REGISTRY", corp)]);
+    assert!(is_npm(fetched(&registries)));
+    for key in ["PNPM_CONFIG_REGISTRY", "BUN_CONFIG_REGISTRY"] {
+        let registries = Registries::load(&dir, [var(key, corp)]);
+        assert_eq!(fetched(&registries), Privacy::Unknown, "{key}");
+    }
+}

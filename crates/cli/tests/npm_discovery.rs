@@ -612,7 +612,7 @@ fn member_folder_uses_the_workspace_root() {
             &[
                 (".git/HEAD", ""),
                 (marker, contents),
-                ("yarn.lock", ""),
+                ("yarn.lock", "# yarn lockfile v1\n"),
                 ("packages/w/package.json", "{}"),
             ],
         );
@@ -694,5 +694,53 @@ fn workspaces_are_a_gap_for_old_lockfiles_only() {
     for (file, lock) in cases {
         let inv = run("old_workspaces", &[(PKG, manifest), (file, &lock)]);
         assert_eq!(inv.gaps, [Gap::Workspaces, Gap::InstalledUnknown], "{file}");
+    }
+}
+
+#[test]
+fn only_a_workspace_member_uses_the_root() {
+    let npm = r#"{"lockfileVersion":3,"packages":{"":{},"packages/w":{}}}"#;
+    let bun = r#"{"lockfileVersion":1,"workspaces":{"":{},"packages/w":{},},}"#;
+    let pnpm = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n\n  packages/w:\n    dependencies:\n";
+    let berry = "__metadata:\n  version: 8\n\n\"w@workspace:packages/w\":\n  resolution: \"w@workspace:packages/w\"\n";
+    let yarn = "# yarn lockfile v1\n";
+    for (name, file, lock) in [
+        ("member_npm", LOCK, npm),
+        ("member_bun", "bun.lock", bun),
+        ("member_pnpm", "pnpm-lock.yaml", pnpm),
+        ("member_berry", "yarn.lock", berry),
+        ("member_yarn", "yarn.lock", yarn),
+    ] {
+        let dir = project(
+            name,
+            &[
+                (".git/HEAD", ""),
+                (PKG, r#"{"workspaces":["packages/*"]}"#),
+                (file, lock),
+                ("packages/w/package.json", "{}"),
+                ("packages/w/src/a.js", ""),
+                ("tools/x/package.json", "{}"),
+                ("packages/w2/package.json", "{}"),
+            ],
+        );
+        assert_eq!(root(&dir.join("packages/w")), dir, "{name}");
+        assert_eq!(root(&dir.join("packages/w/src")), dir, "{name}");
+        // Yarn 1 names no members: its gap covers them
+        if name != "member_yarn" {
+            for other in ["tools/x", "packages/w2"] {
+                assert_eq!(root(&dir.join(other)), dir.join(other), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_specs_keep_the_lockfile_origin() {
+    let manifest = r#"{"dependencies":{"a":"catalog:","b":"^1"}}"#;
+    let lock = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: 'catalog:'\n        version: 1.0.0\n      b:\n        specifier: ^1\n        version: 1.0.0\n\n  packages/w:\n    dependencies:\n      b:\n        specifier: 'catalog:'\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n\n  b@1.0.0:\n    resolution: {integrity: sha512-x}\n";
+    let inv = run("catalog", &[(PKG, manifest), ("pnpm-lock.yaml", lock)]);
+    assert_eq!(inv.dependencies.len(), 3);
+    for dep in &inv.dependencies {
+        assert_eq!(dep.origin, Origin::Configured, "{dep:?}");
     }
 }

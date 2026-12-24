@@ -104,9 +104,11 @@ impl Registries {
 /// Reads every package manager's config. No line is kept or printed: it may hold credentials.
 fn names_other_registry(dir: &Path, env: &[(OsString, OsString)]) -> bool {
     let in_env = env.iter().any(|(key, value)| {
-        key.to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("registry")
+        let key = key.to_string_lossy().to_ascii_lowercase();
+        ["npm_config_", "pnpm_config_", "yarn_", "bun_config_"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+            && key.contains("registry")
             && !value.is_empty()
             && !public_registry(&value.to_string_lossy())
     });
@@ -115,21 +117,28 @@ fn names_other_registry(dir: &Path, env: &[(OsString, OsString)]) -> bool {
         .iter()
         .find(|(key, value)| key == home && !value.is_empty())
         .map(|(_, value)| Path::new(value));
-    let project = [
-        ".npmrc",
-        ".yarnrc",
-        ".yarnrc.yml",
-        "bunfig.toml",
-        "pnpm-workspace.yaml",
-    ]
-    .map(|file| dir.join(file));
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    let project = dir
+        .ancestors()
+        .flat_map(|folder| {
+            [".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml"].map(|file| folder.join(file))
+        })
+        .chain([dir.join("pnpm-workspace.yaml")]);
     let user = home.into_iter().flat_map(|home| {
         [".npmrc", ".yarnrc", ".yarnrc.yml", ".bunfig.toml"].map(|file| home.join(file))
     });
+    let named = env.iter().filter_map(|(key, value)| {
+        let path = (!value.is_empty()).then(|| Path::new(value))?;
+        match key.to_str()?.to_ascii_lowercase().as_str() {
+            "npm_config_userconfig" | "npm_config_globalconfig" => Some(path.to_owned()),
+            "xdg_config_home" => Some(path.join(".bunfig.toml")),
+            _ => None,
+        }
+    });
     in_env
         || project
-            .into_iter()
             .chain(user)
+            .chain(named)
             .any(|file| match npm::read(&file) {
                 Err(ReadError::Missing) => false,
                 Err(_) => true,
@@ -144,15 +153,19 @@ fn names_other_registry(dir: &Path, env: &[(OsString, OsString)]) -> bool {
             })
 }
 
-/// Holds a URL whose host is exactly npmjs or its Yarn mirror.
+/// Holds a URL, and every host it names is exactly npmjs or its Yarn mirror.
 fn public_registry(text: &str) -> bool {
-    ["//registry.npmjs.org", "//registry.yarnpkg.com"]
-        .iter()
-        .any(|host| {
-            text.match_indices(host).any(|(at, _)| {
-                let next = text[at + host.len()..].chars().next();
-                next.is_none_or(|c| c.is_whitespace() || "/\"':".contains(c))
-            })
+    let mut urls = text.split("//").skip(1).peekable();
+    urls.peek().is_some()
+        && urls.all(|url| {
+            let authority = url
+                .split(|c: char| c.is_whitespace() || "/\"'".contains(c))
+                .next()
+                .unwrap_or_default();
+            let host = authority.split(':').next().unwrap_or_default();
+            // before an '@' is a user name, not the host
+            !authority.contains('@')
+                && ["registry.npmjs.org", "registry.yarnpkg.com"].contains(&host)
         })
 }
 
