@@ -14,7 +14,7 @@ use std::time::Duration;
 
 pub const TTL: u64 = 6 * 60 * 60;
 pub const COOLDOWN: u64 = 15 * 60;
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
@@ -26,11 +26,11 @@ struct Project {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Package<P> {
+struct Record<T> {
     schema: u32,
-    name: String,
+    key: String,
     at: u64,
-    packument: P, // &Packument to write, Packument to read
+    value: T, // &T to write, T to read
 }
 
 #[derive(Debug)]
@@ -196,7 +196,9 @@ impl Cache {
         };
         write(&self.project_path(), &record)?;
         // ponytail: eviction is by age only, no size cap; add one if the cache grows too large
-        for folder in ["projects", "packages"] {
+        for folder in [
+            "projects", "packages", "sources", "sites", "releases", "pages", "hosts",
+        ] {
             evict(&self.root.join(folder));
         }
         drop(lock);
@@ -204,31 +206,42 @@ impl Cache {
     }
 
     /// Any age: the caller decides whether stale data is usable.
+    pub fn get<T: DeserializeOwned>(&self, folder: &str, key: &str) -> Option<(u64, T)> {
+        let record: Record<T> = load(&self.record_path(folder, key))?;
+        (record.schema == SCHEMA && record.key == key).then_some((record.at, record.value))
+    }
+
+    pub fn put<T: Serialize>(
+        &self,
+        folder: &str,
+        key: &str,
+        value: &T,
+        now: u64,
+    ) -> io::Result<()> {
+        let record = Record {
+            schema: SCHEMA,
+            key: key.to_owned(),
+            at: now,
+            value,
+        };
+        write(&self.record_path(folder, key), &record)
+    }
+
     pub fn packument(&self, name: &NpmName) -> Option<(u64, Packument)> {
-        let record: Package<Packument> = load(&self.package_path(name))?;
-        (record.schema == SCHEMA && record.name == name.as_str())
-            .then_some((record.at, record.packument))
+        self.get("packages", name.as_str())
     }
 
     pub fn store(&self, name: &NpmName, packument: &Packument, now: u64) -> io::Result<()> {
-        let record = Package {
-            schema: SCHEMA,
-            name: name.as_str().to_owned(),
-            at: now,
-            packument,
-        };
-        write(&self.package_path(name), &record)
+        self.put("packages", name.as_str(), packument, now)
     }
 
     fn project_path(&self) -> PathBuf {
         self.root.join("projects").join(&self.project)
     }
 
-    // hashed: a name may hold '/' and is not a safe file name
-    fn package_path(&self, name: &NpmName) -> PathBuf {
-        self.root
-            .join("packages")
-            .join(sha256(name.as_str().as_bytes()))
+    // hashed: a key may hold '/' and is not a safe file name
+    fn record_path(&self, folder: &str, key: &str) -> PathBuf {
+        self.root.join(folder).join(sha256(key.as_bytes()))
     }
 }
 
@@ -377,7 +390,7 @@ mod tests {
         for folder in ["projects", "packages"] {
             let path = record(&cache, folder);
             let good = fs::read_to_string(&path).unwrap();
-            let old = good.replacen("\"schema\":2", "\"schema\":1", 1);
+            let old = good.replacen("\"schema\":3", "\"schema\":1", 1);
             assert_ne!(old, good);
             for bad in [old.as_str(), "{"] {
                 fs::write(&path, bad).unwrap();
@@ -445,6 +458,18 @@ mod tests {
     }
 
     #[test]
+    fn put_get_round_trip() {
+        let (_, cache) = setup("generic");
+        cache.put("hosts", "a.test", &7u64, NOW).unwrap();
+        assert_eq!(cache.get::<u64>("hosts", "a.test"), Some((NOW, 7)));
+        assert_eq!(cache.get::<u64>("hosts", "b.test"), None);
+        // a record found under another key's file name is a miss
+        let folder = cache.root.join("hosts");
+        fs::rename(record(&cache, "hosts"), folder.join(sha256(b"b.test"))).unwrap();
+        assert_eq!(cache.get::<u64>("hosts", "b.test"), None);
+    }
+
+    #[test]
     fn fresh_start_writes_nothing() {
         let (dir, cache) = setup("nothing");
         assert!(!dir.join("cache").exists());
@@ -467,7 +492,9 @@ mod tests {
         let (_, cache) = setup("eviction");
         let month = Duration::from_secs(31 * 24 * 60 * 60);
         let mut files = Vec::new();
-        for folder in ["projects", "packages"] {
+        for folder in [
+            "projects", "packages", "sources", "sites", "releases", "pages", "hosts",
+        ] {
             fs::create_dir_all(cache.root.join(folder)).unwrap();
             for (name, age) in [("old", month), ("new", Duration::ZERO)] {
                 let path = cache.root.join(folder).join(name);

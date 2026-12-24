@@ -106,6 +106,10 @@ pub fn site(client: &net::Client, url: &str) -> Result<Site, net::Error> {
     let html = reply.value.ok_or(net::Error::Invalid)?;
     let base = reply.url.to_string();
     let home = host(&base);
+    // a homepage that redirects to a forge or npm has no news of its own
+    if is_forge(&base) || home.as_deref() == Some("npmjs.com") {
+        return Ok(Site::default());
+    }
     let resolve = |raw: &str| {
         let href = markup::attr(raw, "href")?;
         let link = clean(&net::join(&reply.url, href.trim())?.to_string())?;
@@ -466,6 +470,35 @@ mod tests {
             found.pages,
             ["https://site.test/blog", "https://site.test/news"]
         );
+    }
+
+    #[test]
+    fn homepage_redirected_to_a_forge_is_empty() {
+        for forge in ["github.com", "www.gitlab.com", "www.npmjs.com"] {
+            let (a, a_addr) = listener();
+            serve(a, move |request, _| {
+                if request.starts_with("GET /robots.txt ") {
+                    response("404 Not Found", "", "")
+                } else {
+                    response(
+                        "302 Found",
+                        &format!("Location: http://{forge}/o/r\r\n"),
+                        "",
+                    )
+                }
+            });
+            let (b, b_addr) = listener();
+            serve(b, |request, _| {
+                if request.starts_with("GET /robots.txt ") {
+                    response("404 Not Found", "", "")
+                } else {
+                    response("200 OK", "", &links(&["/o/r/releases"]))
+                }
+            });
+            let client = testing::client(&[("site.test", a_addr), (forge, b_addr)]);
+            let found = site(&client, "http://site.test/");
+            assert_eq!(found, Ok(Site::default()), "{forge}");
+        }
     }
 
     #[test]

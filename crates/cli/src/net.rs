@@ -410,7 +410,11 @@ impl Client {
                 .filter(|_| !delay.is_zero())
                 .map(|last| last + delay)
                 .filter(|&next| next > now);
-            let slots = if delay.is_zero() { PER_HOST } else { 1 };
+            let slots = if delay.is_zero() && host != "api.github.com" {
+                PER_HOST
+            } else {
+                1
+            };
             if state.active < slots && next.is_none() {
                 self.left
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -1048,6 +1052,26 @@ mod tests {
             assert_eq!(join(&base, location).unwrap(), expected, "{location}");
         }
         assert_eq!(join(&base, "mailto:x@y"), None);
+    }
+
+    #[test]
+    fn github_api_is_serial() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (now, peak) = (active.clone(), most.clone());
+        let (addr, _) = server(move |_, _| {
+            peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(100));
+            now.fetch_sub(1, Ordering::SeqCst);
+            ok()
+        });
+        let client = client(&[("api.github.com", addr)]);
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| get(&client, "http://api.github.com/", Access::Api).unwrap());
+            }
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 1);
     }
 
     #[test]
