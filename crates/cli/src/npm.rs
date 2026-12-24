@@ -199,7 +199,7 @@ fn installed_gap(dir: &Path, locked: &[Dependency]) -> Option<Gap> {
     (differences > 0).then_some(Gap::InstalledDiffers(differences))
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, ReadError> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, ReadError> {
     // checked before opening: a FIFO would block
     let metadata = fs::metadata(path).map_err(|error| match error.kind() {
         ErrorKind::NotFound => ReadError::Missing,
