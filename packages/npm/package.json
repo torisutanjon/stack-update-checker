@@ -1,8 +1,12 @@
 {
   "name": "stack-update-checker",
   "version": "0.0.0",
-  "private": true,
-  "license": "UNLICENSED",
+  "description": "Tells you about dependency updates and security advisories while your dev script runs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/torisutanjon/stack-update-checker.git"
+  },
   "bin": {
     "stack-check": "launcher.mjs"
   },

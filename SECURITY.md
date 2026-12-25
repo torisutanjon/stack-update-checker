@@ -4,13 +4,11 @@
 
 Report privately through GitHub: the repository's **Security** tab, **Report a vulnerability** (<https://github.com/torisutanjon/stack-update-checker/security/advisories/new>). Do not open a public issue for a vulnerability.
 
-MAINTAINER: private vulnerability reporting is currently disabled, so the link above does not work yet; enable it in Settings before any release.
-
 Include the version or commit, the platform, and steps to reproduce.
 
 ## Supported versions
 
-Nothing is published yet, so there is no supported release.
+Only the latest release gets fixes.
 
 ## Scope
 

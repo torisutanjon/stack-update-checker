@@ -60,7 +60,6 @@ function main() {
     const manifest = {
       name: platform,
       version,
-      private: source.private,
       license: source.license,
       repository: source.repository,
       os: [os],
@@ -72,7 +71,7 @@ function main() {
     pack(out, platform, manifest, [[exe, binary], ...LICENSE], extra);
   }
   const optionalDependencies = Object.fromEntries(PLATFORMS.map((name) => [name, version]));
-  pack(out, NAME, { ...source, optionalDependencies }, [['launcher.mjs', join(ROOT, 'packages/npm/launcher.mjs')], ...LICENSE]);
+  pack(out, NAME, { ...source, optionalDependencies }, [['launcher.mjs', join(ROOT, 'packages/npm/launcher.mjs')], ['README.md', join(ROOT, 'README.md')], ...LICENSE]);
 }
 
 try {

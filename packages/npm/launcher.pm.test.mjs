@@ -210,7 +210,7 @@ test('built tarballs install and run the real checker', { skip: POSIX || (!cargo
   const main = json(join(out, NAME));
   assert.equal(Object.keys(main.optionalDependencies).length, 6);
   assert.ok(Object.values(main.optionalDependencies).every((version) => version === main.version));
-  assert.deepEqual([main.private, main.license], [true, 'UNLICENSED']);
+  assert.deepEqual([main.private, main.license], [undefined, 'MIT']);
   assert.ok(!('optionalDependencies' in json(fileURLToPath(new URL('.', import.meta.url)))));
   const platformTgz = join(out, `${platform}-${main.version}.tgz`);
   assert.ok(built.stdout.includes(platformTgz), built.stdout);
