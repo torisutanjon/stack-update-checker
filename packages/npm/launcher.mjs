@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-export const NAME = 'stack-update-checker'; // PLACEHOLDER: final name is the maintainer's choice
+export const NAME = 'stack-update-checker';
 export const VENDORED = '.stack-check/run.mjs';
 export const KEY = 'stackUpdateChecker';
 export const CHECKER = 'stack-check-scan';

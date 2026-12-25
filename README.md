@@ -2,12 +2,6 @@
 
 A development dependency that runs next to your `dev` script and tells you which of your npm dependencies have newer releases or known security advisories. It prints to the terminal (stderr beside your app), changes no dependency, runs no daemon and sends no telemetry. A failing check never changes your app's exit status.
 
-Not published yet, so do not install these names from the npm registry.
-
-MAINTAINER: the package name `stack-update-checker` (and `stack-check`) is a placeholder.
-
-MAINTAINER: no license has been chosen; the packages say `UNLICENSED`.
-
 ## Install and init
 
 Add it as a dev dependency, then run `init` once to wrap your `dev` script. There is no `postinstall` hook: nothing is activated until you run `init`.
@@ -97,11 +91,11 @@ pnpm, Yarn Berry and similar lockfiles do not name the host a package came from.
 
 | platform | x64 | arm64 |
 | --- | --- | --- |
-| Linux, glibc | tested (WSL2) | built, not yet tested |
-| macOS | built, not yet tested | built, not yet tested |
-| Windows | built, not yet tested | built, not yet tested |
+| Linux, glibc | tested (WSL2) | tested in CI |
+| macOS | tested in CI | tested in CI |
+| Windows | tested in CI | tested in CI |
 
-musl Linux (Alpine) is not supported. "Built" means the release workflow is set up to build that platform; the workflow and CI have not run yet. On Windows the launcher alone has had a partial local test run ([docs/test-matrix.md](docs/test-matrix.md)).
+musl Linux (Alpine) is not supported. Checker tests run in CI on all six platforms; launcher tests run on Linux x64, macOS arm64 and Windows x64 ([docs/test-matrix.md](docs/test-matrix.md)).
 
 Each platform needs its own platform package; `node scripts/build-packages.mjs` builds only the one for the machine it runs on.
 
@@ -147,6 +141,10 @@ If you uninstalled first, `.stack-check/run.mjs`, the wrapped script and the `st
 ## Benchmarks
 
 Measured on Linux (WSL2) only: [docs/benchmark.md](docs/benchmark.md).
+
+## License
+
+[MIT](LICENSE)
 
 ## Data attribution
 

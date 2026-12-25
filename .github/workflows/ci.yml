@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [develop, main]
+    branches: [develop]
   workflow_call:
   schedule:
     - cron: '17 5 * * 1'

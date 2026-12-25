@@ -5,8 +5,8 @@ are `node --test` titles in `packages/npm/launcher.test.mjs`. Local evidence is 
 
 | # | requirement | evidence or open |
 | --- | --- | --- |
-| 1 | Publishable and installable npm dev dependency with precompiled executable | open: nothing is published (name and license undecided, `private: true`). Installable from local tarballs: `built tarballs install and run the real checker` (`launcher.pm.test.mjs`), `packs every platform with notices and an executable binary` (`build-packages.test.mjs`) |
-| 2 | Automatic activation where policy permits; one-command fallback otherwise | open: there is no `postinstall`; activation is `stack-check init` ([install-hook-matrix.md](install-hook-matrix.md)). The fallback is proven for npm, Yarn 1 and Bun, not pnpm or Yarn 2+ |
+| 1 | Publishable and installable npm dev dependency with precompiled executable | name and license (MIT) decided; open: awaiting the first publish. Installable from local tarballs: `built tarballs install and run the real checker` (`launcher.pm.test.mjs`), `packs every platform with notices and an executable binary` (`build-packages.test.mjs`) |
+| 2 | Automatic activation where policy permits; one-command fallback otherwise | decided: explicit `stack-check init`, no `postinstall` ([install-hook-matrix.md](install-hook-matrix.md)). The fallback is proven for npm, Yarn 1 and Bun, not pnpm or Yarn 2+ |
 | 3 | Dev command semantics and exit status preserved; idempotent and reversible | `1 wrapPkg stores the command byte-exact`, `2 second init leaves bytes unchanged`, `3 init then remove is byte-identical`, `6 arguments arrive as with a plain script run`, `7 environment matches`, `8 exit code and signal match` |
 | 4 | App and checker run concurrently; startup never depends on the network | `11 an absent or failing checker changes nothing`, `12 a slow checker is killed when the app exits`, `14 piped stdin reaches the app` |
 | 5 | Scanner exits after work; no daemon, orphan or hot-reload rescan | `bare_run_exits_while_stdin_stays_open`, `12`, `13 checker sees EOF when the launcher is SIGKILLed`, `9 SIGTERM to the launcher reaches the app and nothing remains`. No rescan on hot reload by design (the checker starts once per launcher start); no test drives a hot reload |
@@ -21,15 +21,12 @@ are `node --test` titles in `packages/npm/launcher.test.mjs`. Local evidence is 
 | 14 | Private dependencies, data, credentials and filesystem protected; SSRF and parser hardening | `private_and_unproven_scoped_names_never_reach_osv`, `private_names_never_reach_github`, `url_with_credentials_is_not_kept`, `blocked_host_is_never_dialled`, `redirect_to_private_rejected`, `terminal_escapes_in_advisory_and_page_text_are_dropped`, `directories_are_private`, parser fuzzing in `src/fuzz.rs` |
 | 15 | No upgrades, instrumentation, backend, API key, dashboard or telemetry | by design: the only network code is `src/net.rs` with the providers in [README, Privacy](../README.md#privacy); the only project writes are `package.json` scripts and `.stack-check/` (`3`) |
 | 16 | Compact terminal output; silent cache hits; honest coverage | `second_run_is_silent`, `every_high_and_twenty_others`, `nothing_checked_partial_and_incomplete`, `unsendable_and_unpublished_names_are_counted_not_named` |
-| 17 | Tested cross-platform and package-manager matrix | open: CI has never run, so only Linux x64 is proven for the checker (partial local launcher run on Windows, [test-matrix.md](test-matrix.md)). pnpm, Yarn 2+ and PnP launchers are untested |
+| 17 | Tested cross-platform and package-manager matrix | CI has run on all six platforms; open: the release workflow has not run yet (edge cases: [test-matrix.md](test-matrix.md)). pnpm, Yarn 2+ and PnP launchers are untested |
 | 18 | Reversible integration; uninstall documented | `3`, `4 user edits survive unwrap`, `5 uninstall, dev still works` (`launcher.pm.test.mjs`); [README, Uninstall](../README.md#uninstall) |
 | 19 | Performance constraints pass; results and deviations documented | [benchmark.md](benchmark.md): all targets pass on Linux (WSL2); other platforms not measured |
-| 20 | Release integrity, provenance/SBOM, security policy, contributor docs | `.github/workflows/release.yml`, [releasing.md](releasing.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md). open: the workflow has never run and private vulnerability reporting is disabled |
+| 20 | Release integrity, provenance/SBOM, security policy, contributor docs | `.github/workflows/release.yml`, [releasing.md](releasing.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md). CI has run on all six platforms; open: the release workflow has not run yet and private vulnerability reporting is disabled |
 
 ## Waiting on the maintainer
 
-- MAINTAINER: decide on automatic activation (line 2).
-- MAINTAINER: run CI to get cross-platform proof (line 17).
-- MAINTAINER: publishing is not authorized or done (line 1).
-- MAINTAINER: choose a license (line 1).
-- MAINTAINER: choose the final package and command name (line 1).
+- The first publish ([releasing.md](releasing.md)) (line 1).
+- Enable private vulnerability reporting (line 20).

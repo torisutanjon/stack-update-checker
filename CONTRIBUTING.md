@@ -33,6 +33,21 @@ node benchmarks/scanner.mjs          # no network
 node benchmarks/scanner.mjs --live   # real registry and advisory providers
 ```
 
+## Pull request titles
+
+Use the conventional commit format, for example `feat: SUC-021 - what changed`. The title sets what gets released:
+
+| title | release |
+| --- | --- |
+| `feat:` | minor |
+| `fix:`, `perf:`, `revert:` | patch |
+| `!` after the type, or `BREAKING CHANGE` | major |
+| anything else | none |
+
+`BREAKING CHANGE:` counts only at the start of a line in a commit message body, not in the pull request title or description. In a title, use `!`.
+
+Squash pull requests into `develop`. Merge `develop` into `main` with a merge commit. See [docs/releasing.md](docs/releasing.md).
+
 ## Security
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md), not in an issue or pull request.
