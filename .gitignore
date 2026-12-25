@@ -1,0 +1,4 @@
+benchmarks/cached-path/rust/target/
+target/
+node_modules/
+dist/

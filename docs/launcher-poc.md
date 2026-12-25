@@ -6,6 +6,8 @@ Code: `packages/npm/launcher.mjs`. Tests: `launcher.test.mjs` and `launcher.pm.t
 
 - `stack-check init [script]`: wrap a `package.json` script (default `dev`).
 - `stack-check remove [script]`: restore it.
+- `stack-check disable` / `enable`: turn the checker off (`stackUpdateChecker.enabled: false`) or back on.
+- `stack-check doctor`: check the installation; exits 1 if any line fails.
 - `stack-check run <script> [args...]`: run the stored original. The wrapper calls this.
 
 Script names may use letters, digits, `_ : . -`.
@@ -23,7 +25,7 @@ Script names may use letters, digits, `_ : . -`.
 The stored command runs through a shell with extra arguments quoted and appended. stdio is inherited. The launcher exits with that shell's exit code or signal. The shell is:
 
 1. `npm_config_script_shell`, if set.
-2. On Windows, Node's default shell.
+2. On Windows, Node's default shell (`cmd.exe`). Arguments containing `"`, `%`, CR or LF cannot be passed and are refused.
 3. Under Bun (`npm_config_user_agent` starts with `bun/`), the first `bash` on `PATH`, else `sh`.
 4. Under Yarn (`npm_config_user_agent` starts with `yarn/`), `/bin/sh`, as Yarn 1 does.
 5. Otherwise `sh`.
@@ -32,9 +34,13 @@ The stored command runs through a shell with extra arguments quoted and appended
 
 SIGINT, SIGTERM and SIGHUP are forwarded to the shell and all its descendants. When stdin is a TTY, SIGINT is not forwarded: Ctrl+C already reaches the whole terminal group.
 
+After a signal, the launcher waits for every process it saw below the shell to exit before it exits itself, so the app can finish its cleanup. There is no deadline.
+
+On Windows nothing is forwarded: the console delivers Ctrl+C to every process itself.
+
 ## Fail-open
 
-`stack-check-scan` is started beside the app, with its output sent to stderr. If it is absent or fails, the app is unaffected. It is killed when the app exits, and is not started when `CI` is set.
+`stack-check-scan` from the installed platform package (`stack-update-checker-<platform>-<arch>`) is started beside the app, with its output sent to stderr. `PATH` is never searched. If it is absent or fails, the app is unaffected. It is killed when the app exits, and is not started when `CI` is set, `NODE_ENV` is `production`, or checks are disabled.
 
 This covers the checker only. If the stored original or `.stack-check/run.mjs` is missing, the script fails.
 
@@ -46,6 +52,10 @@ This covers the checker only. If the stored original or `.stack-check/run.mjs` i
 - Script replaced after `init` (no longer calls `.stack-check/run.mjs`): your version is kept, the stored original is dropped, and a warning is printed.
 - `init` on an edited wrapper fails and writes nothing: restore the script to the wrapper, then run `remove`.
 - `.stack-check/` is deleted once no stored original remains.
+
+## Packages
+
+`node scripts/build-packages.mjs [--out dist]` packs two tarballs: `stack-update-checker-<platform>-<arch>` with the binary built on this machine, and `stack-update-checker` with the launcher, which lists all six platform packages as `optionalDependencies`. There is no `postinstall` hook. Nothing is published.
 
 ## Results
 
@@ -63,11 +73,11 @@ Fallback commands: `npm exec -- stack-check init`, `yarn stack-check init`, `bun
 
 ## Limits
 
-- `init` refuses to run on Windows: the argument quoting is POSIX and unsafe under `cmd.exe`. `remove` still works.
 - The checker is killed on app exit, but its own child processes are not.
-- Linux/WSL, dash, Node 26 only. macOS, busybox, Windows, Node 18 untested. Yarn 2+, pnpm, npm 12 untested.
+- Tested on Linux/WSL (dash, Node 26) and, for `init`, arguments, exit code and `remove`, on Windows (Node 24). macOS only in CI; busybox, Node 18 untested. Yarn 2+, pnpm, npm 12 untested.
 - SIGTERM sent to the package manager orphans the app, with or without the wrapper.
-- When a shell stays between the launcher and the app, the launcher can return before the app finishes its shutdown cleanup, because the shell dies first. The app's exit code is then lost (measured for SIGTERM; inferred for Ctrl+C).
+- The app's exit code is lost when a shell between it and the launcher dies of the signal first.
+- A process below the shell that ignores the signal keeps the launcher waiting.
 - Signal forwarding finds descendants with `ps`. Without it, and on Windows, only the shell is signalled.
 - With a TTY, SIGINT sent to the launcher pid alone is not forwarded.
 - No workspace or root detection: commands act on the current directory.
