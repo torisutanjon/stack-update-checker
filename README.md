@@ -1,5 +1,7 @@
 # Stack Update Checker
 
+![How my Stack Update Checker looks at me when I still haven't installed the updates it keeps reporting.](https://raw.githubusercontent.com/torisutanjon/stack-update-checker/main/docs/hero.png)
+
 A development dependency that runs next to your `dev` script and tells you which of your npm dependencies have newer releases or known security advisories. It prints to the terminal (stderr beside your app), changes no dependency, runs no daemon and sends no telemetry. A failing check never changes your app's exit status.
 
 ## Install and init
